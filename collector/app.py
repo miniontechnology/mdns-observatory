@@ -7,6 +7,7 @@ a dashboard plus JSON API.
 
 import hmac
 import json
+import logging
 import os
 import sqlite3
 import threading
@@ -21,21 +22,60 @@ from fastapi.staticfiles import StaticFiles
 DB_PATH = os.environ.get("DB_PATH", "/data/mdns.db")
 CHATTY_PPS = float(os.environ.get("CHATTY_PPS", "5"))  # src sustaining >this pps over a minute is "chatty"
 RETENTION_HOURS = int(os.environ.get("RETENTION_HOURS", "72"))
+# Housekeeping: how often the background sweep prunes old rows (seconds).
+HOUSEKEEPING_SECONDS = float(os.environ.get("HOUSEKEEPING_SECONDS", "3600"))
+# Ingest guards: reject oversized batches, and clamp future-dated timestamps
+# so a skewed sensor clock can't create rows retention could never age out.
+MAX_INGEST_BYTES = int(os.environ.get("MAX_INGEST_BYTES", str(8 * 1024 * 1024)))
+MAX_INGEST_EVENTS = int(os.environ.get("MAX_INGEST_EVENTS", "5000"))
+TS_MAX_SKEW_SECONDS = float(os.environ.get("TS_MAX_SKEW_SECONDS", "300"))
 # Optional shared secret: when set, sensors must send it as X-Sensor-Token.
 # Leave unset on a trusted LAN to skip auth entirely.
 SENSOR_TOKEN = os.environ.get("SENSOR_TOKEN", "")
+# Optional dashboard auth: when set, /api/* requires X-Dashboard-Token (or
+# ?token=); /healthz and the static dashboard stay open so the prompt can load.
+DASHBOARD_TOKEN = os.environ.get("DASHBOARD_TOKEN", "")
 
+log = logging.getLogger("mdns.collector")
 app = FastAPI(title="mDNS Observatory")
 _local = threading.local()
-_write_lock = threading.Lock()
+# RLock: the housekeeping sweep is re-entered from the ingest path (same thread).
+_write_lock = threading.RLock()
+_START_TIME = time.time()
+
+# Tables pruned by ts (event streams) vs last_seen (catalog rows folded from
+# events — without pruning they grow for as long as the process runs).
+EVENT_TABLES = ("packets", "questions", "answers", "igmp_events", "ssdp_events", "goodbyes")
+CATALOG_TABLES = ("services", "hosts", "upnp_devices")
+_last_housekeeping = {"at": 0.0, "deleted": 0, "vacuumed": False, "runs": 0}
+
+
+@app.middleware("http")
+async def dashboard_auth(request: Request, call_next):
+    """Opt-in dashboard auth. When DASHBOARD_TOKEN is set, every /api/* call
+    needs X-Dashboard-Token (or ?token=); /healthz and static files stay open
+    so the dashboard's login prompt can load. Unset = open LAN dashboard."""
+    path = request.url.path
+    if not DASHBOARD_TOKEN or path == "/healthz" or not path.startswith("/api/"):
+        return await call_next(request)
+    supplied = request.headers.get("x-dashboard-token") or request.query_params.get("token") or ""
+    auth = request.headers.get("authorization", "")
+    if auth.startswith("Bearer ") and hmac.compare_digest(auth[7:], DASHBOARD_TOKEN):
+        return await call_next(request)
+    if hmac.compare_digest(supplied, DASHBOARD_TOKEN):
+        return await call_next(request)
+    return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
 
 
 def db() -> sqlite3.Connection:
     if not hasattr(_local, "conn"):
-        os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+        dirname = os.path.dirname(DB_PATH)
+        if dirname:  # a bare filename (DB_PATH=mdns.db) has no directory part
+            os.makedirs(dirname, exist_ok=True)
         _local.conn = sqlite3.connect(DB_PATH, check_same_thread=False)
         _local.conn.row_factory = sqlite3.Row
         _local.conn.execute("PRAGMA journal_mode=WAL")
+        _local.conn.execute("PRAGMA busy_timeout=5000")
     return _local.conn
 
 
@@ -115,6 +155,30 @@ def init_db():
                 proto TEXT, what TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_goodbyes_ts ON goodbyes(ts);
+
+            -- composite indexes for the hot read paths: activity join
+            -- (src_ip, ts window), memberships grouping, reflector/TTL
+            -- heuristics keyed on src_mac.
+            CREATE INDEX IF NOT EXISTS idx_questions_src_ts ON questions(src_ip, ts);
+            CREATE INDEX IF NOT EXISTS idx_answers_src_ts ON answers(src_ip, ts);
+            CREATE INDEX IF NOT EXISTS idx_packets_mac_ts ON packets(src_mac, ts);
+            CREATE INDEX IF NOT EXISTS idx_answers_mac_ts ON answers(src_mac, ts);
+            CREATE INDEX IF NOT EXISTS idx_igmp_member ON igmp_events(src_ip, group_addr, vlan);
+
+            -- sensor liveness (heartbeat upserts); lets the dashboard show which
+            -- sensors are alive without scanning the packets table.
+            CREATE TABLE IF NOT EXISTS sensors (
+                sensor_id TEXT PRIMARY KEY,
+                interface TEXT,
+                last_seen REAL
+            );
+
+            -- catalog tables are upserted by PK so they don't grow unbounded on
+            -- their own, but stale devices linger; these indexes keep the
+            -- housekeeping last_seen sweeps off full scans.
+            CREATE INDEX IF NOT EXISTS idx_services_last_seen ON services(last_seen);
+            CREATE INDEX IF NOT EXISTS idx_hosts_last_seen ON hosts(last_seen);
+            CREATE INDEX IF NOT EXISTS idx_upnp_last_seen ON upnp_devices(last_seen);
             """
         )
         try:
@@ -124,10 +188,261 @@ def init_db():
         c.commit()
 
 
+def housekeeping() -> dict:
+    """Prune aged rows from every table, then VACUUM when it pays for itself.
+
+    Event tables age out by ``ts``; catalog tables (services/hosts/upnp_devices)
+    age out by ``last_seen`` — without that they grow for as long as the
+    process runs. VACUUM only runs when free pages exceed a quarter of the
+    file, so the write amplification is worth the reclaimed disk.
+    """
+    now = time.time()
+    cutoff = now - RETENTION_HOURS * 3600
+    c = db()
+    deleted = 0
+    vacuumed = False
+    try:
+        with _write_lock:
+            for table in EVENT_TABLES:
+                deleted += c.execute(f"DELETE FROM {table} WHERE ts < ?", (cutoff,)).rowcount
+            # gone services age out an hour after their goodbye; live ones get
+            # the full retention window.
+            c.execute(
+                "DELETE FROM services WHERE last_seen < ? OR (gone = 1 AND last_seen < ?)",
+                (cutoff, now - 3600),
+            )
+            c.execute("DELETE FROM hosts WHERE last_seen < ?", (cutoff,))
+            c.execute("DELETE FROM upnp_devices WHERE last_seen < ?", (cutoff,))
+            c.commit()
+            page_count = c.execute("PRAGMA page_count").fetchone()[0]
+            freelist = c.execute("PRAGMA freelist_count").fetchone()[0]
+            if page_count and freelist * 4 > page_count:
+                c.execute("VACUUM")
+                vacuumed = True
+    except Exception:
+        log.exception("housekeeping sweep failed")
+        try:
+            c.rollback()
+        except sqlite3.Error:
+            pass
+        return {"at": now, "deleted": 0, "vacuumed": False, "runs": _last_housekeeping["runs"], "error": True}
+    _last_housekeeping.update(
+        at=now, deleted=deleted, vacuumed=vacuumed, runs=_last_housekeeping["runs"] + 1
+    )
+    log.info("housekeeping: pruned %d row(s), vacuum=%s", deleted, vacuumed)
+    return dict(_last_housekeeping)
+
+
+def _housekeeping_loop():
+    while True:
+        time.sleep(HOUSEKEEPING_SECONDS)
+        housekeeping()
+
+
 @app.on_event("startup")
 def startup():
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     init_db()
+    housekeeping()  # sweep leftovers from previous runs before serving traffic
+    threading.Thread(target=_housekeeping_loop, name="housekeeping", daemon=True).start()
     unifi.start()
+
+
+def _clamp_ts(value, now: float) -> float:
+    """Clamp a client-supplied timestamp. A skewed sensor clock must not be
+    able to create future-dated rows that retention could never age out."""
+    try:
+        ts = float(value)
+    except (TypeError, ValueError):
+        return now
+    return min(ts, now + TS_MAX_SKEW_SECONDS)
+
+
+def _store_event(c, ev: dict, sensor_id: str, interface: str, now: float):
+    """Insert one parsed event (or its derived rows). Raises on malformed
+    input; the caller counts the failure and moves on."""
+    ts = _clamp_ts(ev.get("ts"), now)
+    vlan = ev.get("vlan", 0)
+    if ev.get("kind") == "igmp":
+        for g in ev.get("groups", []):
+            c.execute(
+                "INSERT INTO igmp_events (ts,sensor_id,vlan,src_ip,src_mac,dst_ip,group_addr,action,record) VALUES (?,?,?,?,?,?,?,?,?)",
+                (ts, sensor_id, vlan, ev.get("src_ip"), ev.get("src_mac"), ev.get("dst_ip"), g["group"], g["action"], g["record"]),
+            )
+        return
+    if ev.get("kind") == "ssdp":
+        c.execute(
+            "INSERT INTO ssdp_events (ts,sensor_id,vlan,src_ip,src_mac,dst_ip,dport,method,st,nts,usn,location,server,mcast) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (ts, sensor_id, vlan, ev.get("src_ip"), ev.get("src_mac"), ev.get("dst_ip"),
+             ev.get("dport"), ev.get("method"), ev.get("st"), ev.get("nts"),
+             ev.get("usn"), ev.get("location"), ev.get("server"),
+             1 if ev.get("mcast") else 0),
+        )
+        usn = ev.get("usn")
+        if usn:
+            base = usn.split("::")[0]  # uuid before the service suffix
+            row = c.execute("SELECT sts FROM upnp_devices WHERE usn=?", (base,)).fetchone()
+            sts = set(json.loads(row[0])) if row else set()
+            if ev.get("st"):
+                sts.add(ev["st"])
+            c.execute(
+                """INSERT INTO upnp_devices (usn,sts,src_ip,src_mac,location,server,first_seen,last_seen,vlan,last_nts)
+                   VALUES (?,?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(usn) DO UPDATE SET sts=excluded.sts, src_ip=excluded.src_ip,
+                     src_mac=excluded.src_mac, location=COALESCE(excluded.location, upnp_devices.location),
+                     server=COALESCE(excluded.server, upnp_devices.server),
+                     last_seen=excluded.last_seen, last_nts=excluded.last_nts""",
+                (base, json.dumps(sorted(sts)), ev.get("src_ip"), ev.get("src_mac"),
+                 ev.get("location"), ev.get("server"), ts, ts, vlan, ev.get("nts")),
+            )
+        if ev.get("nts") == "ssdp:byebye":
+            c.execute(
+                "INSERT INTO goodbyes (ts,sensor_id,vlan,src_ip,src_mac,proto,what) VALUES (?,?,?,?,?,?,?)",
+                (ts, sensor_id, vlan, ev.get("src_ip"), ev.get("src_mac"), "ssdp", ev.get("st") or usn),
+            )
+        return
+    is_resp = 1 if ev.get("is_response") else 0
+    c.execute(
+        """INSERT INTO packets
+           (ts,sensor_id,interface,vlan,src_mac,src_ip,dst_ip,ip_ttl,is_response,unicast,parse_error,size)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (
+            ts, sensor_id, interface, vlan, ev.get("src_mac"), ev.get("src_ip"),
+            ev.get("dst_ip"), ev.get("ip_ttl"), is_resp,
+            1 if ev.get("unicast") else 0, 1 if ev.get("parse_error") else 0,
+            ev.get("size"),
+        ),
+    )
+    for q in ev.get("questions", []):
+        c.execute(
+            "INSERT INTO questions (ts,sensor_id,vlan,src_ip,src_mac,name,qtype,unicast_wanted) VALUES (?,?,?,?,?,?,?,?)",
+            (ts, sensor_id, vlan, ev.get("src_ip"), ev.get("src_mac"), q["name"], q["qtype"], 1 if q.get("unicast_wanted") else 0),
+        )
+    for a in ev.get("answers", []):
+        c.execute(
+            "INSERT INTO answers (ts,sensor_id,vlan,src_ip,src_mac,name,rtype,ttl,rdata,section) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (ts, sensor_id, vlan, ev.get("src_ip"), ev.get("src_mac"), a["name"], a["rtype"], a["ttl"], a["rdata"], a["section"]),
+        )
+        # RFC 6762 goodbye: records re-announced with TTL 0
+        if a["ttl"] == 0 and a["rtype"] in ("PTR", "SRV"):
+            what = a["rdata"] if a["rtype"] == "PTR" else a["name"]
+            c.execute(
+                "INSERT INTO goodbyes (ts,sensor_id,vlan,src_ip,src_mac,proto,what) VALUES (?,?,?,?,?,?,?)",
+                (ts, sensor_id, vlan, ev.get("src_ip"), ev.get("src_mac"), "mdns", what),
+            )
+            inst = what.split(" (")[0].rstrip(".") if a["rtype"] == "PTR" else a["name"].rstrip(".")
+            c.execute("UPDATE services SET gone=1 WHERE instance=?", (inst,))
+    update_services(c, ts, sensor_id, vlan, ev.get("answers", []))
+
+
+@app.post("/api/events")
+async def ingest(request: Request):
+    if SENSOR_TOKEN and not hmac.compare_digest(
+        request.headers.get("x-sensor-token", ""), SENSOR_TOKEN
+    ):
+        return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
+    length = request.headers.get("content-length")
+    if length and int(length) > MAX_INGEST_BYTES:
+        return JSONResponse({"ok": False, "error": "payload too large"}, status_code=413)
+    try:
+        body = await request.json()
+    except ValueError:
+        return JSONResponse({"ok": False, "error": "invalid JSON body"}, status_code=400)
+    if not isinstance(body, dict):
+        return JSONResponse({"ok": False, "error": "expected a JSON object"}, status_code=400)
+    sensor_id = str(body.get("sensor_id", "unknown"))[:64]
+    interface = str(body.get("interface", ""))[:64]
+    events = body.get("events", [])
+    if not isinstance(events, list):
+        return JSONResponse({"ok": False, "error": "events must be a list"}, status_code=400)
+    if len(events) > MAX_INGEST_EVENTS:
+        return JSONResponse(
+            {"ok": False, "error": f"batch too large (max {MAX_INGEST_EVENTS} events)"},
+            status_code=413,
+        )
+    c = db()
+    now = time.time()
+    accepted = rejected = 0
+    try:
+        with _write_lock:  # one writer at a time — SQLite serializes writes anyway
+            for ev in events:
+                if not isinstance(ev, dict):
+                    rejected += 1
+                    continue
+                try:
+                    _store_event(c, ev, sensor_id, interface, now)
+                    accepted += 1
+                except Exception:
+                    # one malformed event must not roll back the whole batch
+                    rejected += 1
+                    log.warning("dropped malformed event from %s", sensor_id, exc_info=True)
+            c.commit()
+            # The housekeeping thread owns the periodic sweep; this inline
+            # sweep only fires when the thread hasn't run for a full interval
+            # (e.g. it died), so an idle collector still prunes.
+            if now - _last_housekeeping["at"] > HOUSEKEEPING_SECONDS:
+                housekeeping()
+    except Exception as e:
+        c.rollback()
+        log.exception("ingest failed")
+        return JSONResponse({"ok": False, "error": "internal error"}, status_code=500)
+    return {"ok": True, "received": len(events), "accepted": accepted, "rejected": rejected}
+
+
+@app.post("/api/heartbeat")
+async def heartbeat(request: Request):
+    """Sensor liveness ping — recorded even when no events were captured."""
+    if SENSOR_TOKEN and not hmac.compare_digest(
+        request.headers.get("x-sensor-token", ""), SENSOR_TOKEN
+    ):
+        return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
+    try:
+        body = await request.json()
+    except ValueError:
+        return JSONResponse({"ok": False, "error": "invalid JSON body"}, status_code=400)
+    sensor_id = str(body.get("sensor_id", "unknown"))[:64]
+    interface = str(body.get("interface", ""))[:64]
+    c = db()
+    with _write_lock:
+        c.execute(
+            """INSERT INTO sensors (sensor_id, interface, last_seen) VALUES (?,?,?)
+               ON CONFLICT(sensor_id) DO UPDATE SET
+                 interface=excluded.interface, last_seen=excluded.last_seen""",
+            (sensor_id, interface, time.time()),
+        )
+        c.commit()
+    return {"ok": True}
+
+
+@app.get("/healthz")
+def healthz():
+    """Liveness probe for Docker healthchecks — no auth, no DB required."""
+    return {"ok": True, "uptime_s": round(time.time() - _START_TIME, 1)}
+
+
+@app.get("/api/status")
+def status():
+    """Operational status for the dashboard health strip."""
+    c = db()
+    tables = {}
+    for t in EVENT_TABLES + CATALOG_TABLES:
+        tables[t] = c.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+    try:
+        db_bytes = os.path.getsize(DB_PATH)
+    except OSError:
+        db_bytes = 0
+    sensors = [dict(r) for r in c.execute(
+        "SELECT sensor_id, interface, last_seen FROM sensors ORDER BY sensor_id"
+    )]
+    return {
+        "uptime_s": round(time.time() - _START_TIME, 1),
+        "retention_hours": RETENTION_HOURS,
+        "housekeeping": dict(_last_housekeeping),
+        "db_bytes": db_bytes,
+        "tables": tables,
+        "sensors": sensors,
+        "unifi": unifi.status(),
+    }
 
 
 def update_services(c, ts, sensor_id, vlan, answers):
@@ -183,108 +498,6 @@ def update_services(c, ts, sensor_id, vlan, answers):
                 """UPDATE services SET addresses=? WHERE host=?""",
                 (json.dumps(sorted(addrs)), host),
             )
-
-
-@app.post("/api/events")
-async def ingest(request: Request):
-    if SENSOR_TOKEN and not hmac.compare_digest(
-        request.headers.get("x-sensor-token", ""), SENSOR_TOKEN
-    ):
-        return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
-    body = await request.json()
-    sensor_id = body.get("sensor_id", "unknown")
-    interface = body.get("interface", "")
-    events = body.get("events", [])
-    c = db()
-    now = time.time()
-    try:
-      with _write_lock:  # one writer at a time — SQLite serializes writes anyway
-        for ev in events:
-            ts = ev.get("ts", now)
-            vlan = ev.get("vlan", 0)
-            if ev.get("kind") == "igmp":
-                for g in ev.get("groups", []):
-                    c.execute(
-                        "INSERT INTO igmp_events (ts,sensor_id,vlan,src_ip,src_mac,dst_ip,group_addr,action,record) VALUES (?,?,?,?,?,?,?,?,?)",
-                        (ts, sensor_id, vlan, ev.get("src_ip"), ev.get("src_mac"), ev.get("dst_ip"), g["group"], g["action"], g["record"]),
-                    )
-                continue
-            if ev.get("kind") == "ssdp":
-                c.execute(
-                    "INSERT INTO ssdp_events (ts,sensor_id,vlan,src_ip,src_mac,dst_ip,dport,method,st,nts,usn,location,server,mcast) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (ts, sensor_id, vlan, ev.get("src_ip"), ev.get("src_mac"), ev.get("dst_ip"),
-                     ev.get("dport"), ev.get("method"), ev.get("st"), ev.get("nts"),
-                     ev.get("usn"), ev.get("location"), ev.get("server"),
-                     1 if ev.get("mcast") else 0),
-                )
-                usn = ev.get("usn")
-                if usn:
-                    base = usn.split("::")[0]  # uuid before the service suffix
-                    row = c.execute("SELECT sts FROM upnp_devices WHERE usn=?", (base,)).fetchone()
-                    sts = set(json.loads(row[0])) if row else set()
-                    if ev.get("st"):
-                        sts.add(ev["st"])
-                    c.execute(
-                        """INSERT INTO upnp_devices (usn,sts,src_ip,src_mac,location,server,first_seen,last_seen,vlan,last_nts)
-                           VALUES (?,?,?,?,?,?,?,?,?,?)
-                           ON CONFLICT(usn) DO UPDATE SET sts=excluded.sts, src_ip=excluded.src_ip,
-                             src_mac=excluded.src_mac, location=COALESCE(excluded.location, upnp_devices.location),
-                             server=COALESCE(excluded.server, upnp_devices.server),
-                             last_seen=excluded.last_seen, last_nts=excluded.last_nts""",
-                        (base, json.dumps(sorted(sts)), ev.get("src_ip"), ev.get("src_mac"),
-                         ev.get("location"), ev.get("server"), ts, ts, vlan, ev.get("nts")),
-                    )
-                if ev.get("nts") == "ssdp:byebye":
-                    c.execute(
-                        "INSERT INTO goodbyes (ts,sensor_id,vlan,src_ip,src_mac,proto,what) VALUES (?,?,?,?,?,?,?)",
-                        (ts, sensor_id, vlan, ev.get("src_ip"), ev.get("src_mac"), "ssdp", ev.get("st") or usn),
-                    )
-                continue
-            is_resp = 1 if ev.get("is_response") else 0
-            c.execute(
-                """INSERT INTO packets
-                   (ts,sensor_id,interface,vlan,src_mac,src_ip,dst_ip,ip_ttl,is_response,unicast,parse_error,size)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (
-                    ts, sensor_id, interface, vlan, ev.get("src_mac"), ev.get("src_ip"),
-                    ev.get("dst_ip"), ev.get("ip_ttl"), is_resp,
-                    1 if ev.get("unicast") else 0, 1 if ev.get("parse_error") else 0,
-                    ev.get("size"),
-                ),
-            )
-            for q in ev.get("questions", []):
-                c.execute(
-                    "INSERT INTO questions (ts,sensor_id,vlan,src_ip,src_mac,name,qtype,unicast_wanted) VALUES (?,?,?,?,?,?,?,?)",
-                    (ts, sensor_id, vlan, ev.get("src_ip"), ev.get("src_mac"), q["name"], q["qtype"], 1 if q.get("unicast_wanted") else 0),
-                )
-            for a in ev.get("answers", []):
-                c.execute(
-                    "INSERT INTO answers (ts,sensor_id,vlan,src_ip,src_mac,name,rtype,ttl,rdata,section) VALUES (?,?,?,?,?,?,?,?,?,?)",
-                    (ts, sensor_id, vlan, ev.get("src_ip"), ev.get("src_mac"), a["name"], a["rtype"], a["ttl"], a["rdata"], a["section"]),
-                )
-                # RFC 6762 goodbye: records re-announced with TTL 0
-                if a["ttl"] == 0 and a["rtype"] in ("PTR", "SRV"):
-                    what = a["rdata"] if a["rtype"] == "PTR" else a["name"]
-                    c.execute(
-                        "INSERT INTO goodbyes (ts,sensor_id,vlan,src_ip,src_mac,proto,what) VALUES (?,?,?,?,?,?,?)",
-                        (ts, sensor_id, vlan, ev.get("src_ip"), ev.get("src_mac"), "mdns", what),
-                    )
-                    inst = what.split(" (")[0].rstrip(".") if a["rtype"] == "PTR" else a["name"].rstrip(".")
-                    c.execute("UPDATE services SET gone=1 WHERE instance=?", (inst,))
-            update_services(c, ts, sensor_id, vlan, ev.get("answers", []))
-        # cheap retention sweep
-        cutoff = now - RETENTION_HOURS * 3600
-        c.execute("DELETE FROM packets WHERE ts < ?", (cutoff,))
-        c.execute("DELETE FROM questions WHERE ts < ?", (cutoff,))
-        c.execute("DELETE FROM answers WHERE ts < ?", (cutoff,))
-        c.execute("DELETE FROM igmp_events WHERE ts < ?", (cutoff,))
-        c.execute("DELETE FROM ssdp_events WHERE ts < ?", (cutoff,))
-        c.execute("DELETE FROM goodbyes WHERE ts < ?", (cutoff,))
-        c.commit()
-    except Exception as e:
-        c.rollback()
-        return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
-    return {"ok": True, "received": len(events)}
 
 
 # ---------- API ----------
@@ -393,12 +606,22 @@ def questions(minutes: int = Query(30, le=1440)):
 @app.get("/api/activity")
 def activity(limit: int = Query(50, le=500)):
     c = db()
+    # LIMIT inside GROUP_CONCAT applies to the aggregate row, not the rows —
+    # it never truncated. Rank with a window function and cap at 3 per packet.
     rows = c.execute(
         """SELECT p.ts, p.sensor_id, p.vlan, p.src_ip, p.src_mac, p.is_response, p.ip_ttl,
-                  (SELECT GROUP_CONCAT(name || '/' || qtype) FROM questions q
-                    WHERE q.src_ip = p.src_ip AND abs(q.ts - p.ts) < 0.01 LIMIT 3) qs,
-                  (SELECT GROUP_CONCAT(rtype || ' ' || name) FROM answers a
-                    WHERE a.src_ip = p.src_ip AND abs(a.ts - p.ts) < 0.01 LIMIT 3) ans
+                  (SELECT GROUP_CONCAT(part) FROM (
+                      SELECT (q.name || '/' || q.qtype) AS part,
+                             row_number() OVER (ORDER BY q.ts) rn
+                      FROM questions q
+                      WHERE q.src_ip = p.src_ip AND abs(q.ts - p.ts) < 0.01
+                  ) WHERE rn <= 3) qs,
+                  (SELECT GROUP_CONCAT(part) FROM (
+                      SELECT (a.rtype || ' ' || a.name) AS part,
+                             row_number() OVER (ORDER BY a.ts) rn
+                      FROM answers a
+                      WHERE a.src_ip = p.src_ip AND abs(a.ts - p.ts) < 0.01
+                  ) WHERE rn <= 3) ans
            FROM packets p ORDER BY p.ts DESC LIMIT ?""",
         (limit,),
     ).fetchall()
