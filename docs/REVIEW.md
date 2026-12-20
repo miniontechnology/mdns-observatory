@@ -1,0 +1,93 @@
+# Security & reliability review — 2026-12
+
+Scope: full source review of collector (`app.py`, `unifi.py`), sensor (`sensor.py`),
+dashboard (`static/index.html`), deploy files, and CI, at commit `675c1fe`.
+Threat model: self-hosted LAN observability tool; the dashboard is unauthenticated
+by design on a trusted LAN (README states this). Severity is relative to that model.
+
+## Verified strengths
+
+- All SQL is parameterized; no injection found in any endpoint.
+- `SENSOR_TOKEN` compared with `hmac.compare_digest` (constant time).
+- Collector image runs non-root (uid 1000); CI permissions scoped to
+  `contents: read` + `packages: write`; dependency pins are exact (`==`).
+- Dashboard escapes HTML entities via `esc()` on every interpolated field
+  (one URL-scheme hole remains — S1).
+- No secrets in the repo or git history (scanned).
+- Sensor drops gracefully on parse errors from dnslib; IGMP/SSDP parsers have
+  length guards (one gap remains — R3).
+
+## Findings
+
+### Security
+
+| id | sev | finding | fix |
+|----|-----|---------|-----|
+| S1 | Medium | **Stored XSS via SSDP LOCATION.** `index.html` renders `<a href="${esc(d.location)}">`; `esc()` escapes quotes but not URL schemes, and `location` comes from attacker-controllable SSDP headers. A `javascript:`/`data:` URL executes on click in the dashboard origin. | Scheme allowlist (http/https only); anything else renders as plain text. |
+| S2 | Medium | **Unbounded, unvalidated ingest.** `POST /api/events` has no body-size limit and no batch cap; one malformed event (`g["group"]`, `q["name"]`, `a["ttl"]` KeyErrors) rolls back the *whole batch* (500) and the sensor then drops it entirely — a data-loss amplifier. A giant body can stall the single write lock. | Body-size cap, batch-size cap, per-event error tolerance (skip bad event, count errors), `sensor_id`/`interface` length caps. |
+| S3 | Low | **Client-controlled timestamps.** `ts` comes from the sensor unvalidated; a future `ts` makes rows immortal (retention never prunes them) and skews charts. | Clamp future timestamps to `now + skew` at ingest; count clamps. |
+| S4 | Medium | **UniFi TLS verification unconditionally off.** `unifi.py::_ssl_ctx()` sets `CERT_NONE` + `check_hostname=False` for *all* controller traffic, including the login POST that carries `UNIFI_USER`/`UNIFI_PASS` — a MITM can harvest controller credentials. Documented tradeoff (self-signed UDM certs), but credentials make it worse than "read-only telemetry". | Opt-in verification: `UNIFI_VERIFY=true` + `UNIFI_CA_BUNDLE=/path/ca.pem`; loud startup warning while unverified. Default unchanged (self-signed UDM keeps working). |
+| S5 | Low (documented tradeoff) | **No auth on dashboard/API.** `SENSOR_TOKEN` guards ingest only; anyone on the LAN can read all telemetry and the dashboard. README documents LAN-only trust. | Optional `DASHBOARD_TOKEN` (off by default, backward compatible): gates `/api/*` (except `/healthz`, `/api/events`) via `X-Dashboard-Token` header or `?token=*** Dashboard prompts once on 401 and stores it in localStorage. |
+| S6 | Low | **Sensor container runs as root.** Needs `NET_RAW` for AF_PACKET, but nothing else needs root. | `cap_drop: [ALL]` + `cap_add: [NET_RAW]` + `no-new-privileges` in compose. |
+| S7 | Low | **Compose lacks hardening/healthchecks.** No `cap_drop`, `no-new-privileges`, `read_only`, or healthchecks; images pinned to `:latest` only (CI also pushes SHA tags). | Add hardening + healthchecks to both compose files; document SHA-tag pinning. |
+| S8 | Info | CI actions pinned to major tags (`@v4`), not SHAs. | Note only; SHA pinning is a maintainer call. |
+| S9 | Info | Ingest errors return `str(e)` to the caller (internal detail leak). Acceptable on a LAN; now also logged server-side. | Log server-side; keep response shape. |
+| S10 | Medium | **Known-vulnerable pinned dependencies.** `pip-audit` on the pinned requirements: `requests==2.32.3` (PYSEC-2026-1872, -2275) and transitive `starlette==0.41.3` via `fastapi==0.115.6` (8 PYSECs: -161, -1941, -1942, -2280, -2281, -248, -249). | Bump pins: `requests==2.34.2`, `fastapi==0.168.3` (pulls starlette ≥1.x); re-audit clean. |
+
+### Reliability
+
+| id | sev | finding | fix |
+|----|-----|---------|-----|
+| R1 | High | **Sensor drops batches on any flush failure** (`sensor.py` flush loop prints "N events dropped" and discards). One bad event → collector 500 → whole batch lost forever. | Requeue failed batches (bounded deque, drop-oldest); treat 401 as permanent (drop + loud log), transient errors as retry. |
+| R2 | High | **Sensor queue is unbounded** (`_queue = []`). Collector down for hours → unbounded memory growth on the NAS. | `deque(maxlen=N)`, count drops. |
+| R3 | High | **Sensor capture loop can crash.** `parse_packet` is unguarded in the main loop; a truncated IPv4 frame reaches `socket.inet_ntoa` with a short slice (the length check happens *after*), raising and killing the loop → container restart → data loss. | try/except per packet with a parse-error counter. |
+| R4 | Medium | **No final flush on shutdown.** SIGTERM exits with up to `BATCH_MAX` queued events lost. | Flush remaining queue on SIGINT/SIGTERM (bounded wait). |
+| R5 | High | **Housekeeping is ingest-coupled and incomplete — the "month of data" problem.** The retention sweep (app.py:275) runs *only inside the ingest path* and covers only the 6 event tables. `services`, `hosts`, `upnp_devices` are **never** pruned (every device ever seen persists forever), pruning stops entirely when sensors stop, and there is no `VACUUM` — the SQLite file grows to its high-water mark and never shrinks. | Background housekeeping thread (startup + hourly): prune event tables by `ts`, catalog tables by `last_seen` (`CATALOG_RETENTION_HOURS`, default 7d), WAL checkpoint every cycle, `VACUUM` when the file exceeds `VACUUM_AFTER_MB`. Indexes on `services/hosts/upnp_devices(last_seen)` to keep pruning cheap. Expose state via `/api/status` + dashboard. |
+| R6 | Low | No `busy_timeout` on SQLite connections — ingest writer vs. housekeeping writer can hit `database is locked`. | `PRAGMA busy_timeout` on all connections. |
+| R7 | Low | `db()` calls `os.makedirs(os.path.dirname(DB_PATH))` — crashes with `FileNotFoundError` when `DB_PATH` has no directory component (e.g. `mdns.db`). | Guard empty dirname. |
+| R8 | Medium | **`/api/activity` correlated subqueries are broken and slow.** `LIMIT 3` inside `GROUP_CONCAT(...)` limits the aggregate's *output rows* (always 1) — a no-op; it concatenates every matching row. And `abs(q.ts - p.ts) < 0.01` cannot use an index → per-row scan. | Rewrite as inner subquery with `ts BETWEEN p.ts-0.01 AND p.ts+0.01 LIMIT 3`; add `(src_ip, ts)` indexes on `questions`/`answers`. |
+| R9 | Low | `/api/memberships` scans the full `igmp_events` table every 5s poll (bounded by retention, but wasteful). | Add a `hours` window param (default 24). |
+| R10 | Low | `/api/summary` does a full `packets` scan `GROUP BY sensor_id` every 5s poll. | Maintain a `sensors` registry table on ingest; summary reads it directly. |
+
+### Observability
+
+| id | finding | fix |
+|----|---------|-----|
+| O1 | No `/healthz`; no Docker `HEALTHCHECK` or compose healthcheck. | `/healthz` endpoint + image/compose healthchecks. |
+| O2 | **No sensor liveness.** Collector cannot distinguish "sensor idle" from "sensor dead"; the only signal is stale `last_seen` from a full table scan. | Sensor sends a heartbeat every 30s (even when idle, carrying queue depth + drop counters); collector keeps a `sensors` registry (first/last seen, heartbeat, events, drops); dashboard health strip with per-sensor online/warn/offline dots. |
+| O3 | No system status visibility (DB size, retention config, last housekeeping run, ingest error counts). | `/api/status` + header system pill. |
+| O4 | No server-side logging at all (print-only sensor; ingest errors returned to caller but never logged). | `logging` with levels; log ingest errors, housekeeping results, sensor state changes. |
+| O5 | Sensor reports nothing about itself (drops/queue invisible). | Heartbeat carries `queued`/`dropped`/`errors`; dashboard shows them. |
+| O6 | Deprecated `@app.on_event("startup")`. | Migrate to lifespan context manager; housekeeping thread stops cleanly on shutdown. |
+
+### UI / usability ("as much useful info as possible without overloading")
+
+| id | finding | fix |
+|----|---------|-----|
+| U1 | Flat wall of 11 equally-weighted cards; everything competes. | Progressive disclosure: Traffic + Alerts always visible; Service catalog always visible with filter; Multicast, SSDP/UPnP, and Queries/raw-activity collapse into `<details>` sections (state persisted). |
+| U2 | No sensor-health or system-health visibility. | Header strip: per-sensor status dots (online/warn/offline from heartbeats), DB size, retention config, last housekeeping run. |
+| U3 | 13 API calls every 5s regardless of tab visibility. | Split polling: fast (5s) summary/timeseries/talkers/alerts/services/status; slow (15s) detail endpoints; all paused when the tab is hidden. |
+| U4 | Service catalog shows every stale/gone service forever (opacity 45%) — the "month of data" in the UI. | Hide stale/gone by default with a count badge + toggle; text filter box. |
+| U5 | S1 XSS (above). | Scheme allowlist on the UPnP location link. |
+
+## Remediation plan (branch `fix/housekeeping-ui-security`)
+
+1. **docs** — this review + plan.
+2. **collector: housekeeping** — `collector/housekeeping.py` (prune events + catalogs, WAL checkpoint, VACUUM over threshold, background loop with stop event, startup sweep); wire into lifespan; new indexes (`services/hosts/upnp_devices.last_seen`, `questions/answers (src_ip, ts)`); `busy_timeout`; dirname guard. *(R5–R7, part of R10)*
+3. **collector: observability** — `sensors` registry table upserted on ingest + heartbeat; `/healthz`; `/api/status` (db size, retention config, housekeeping state, ingest counters); sensor liveness in `/api/summary`; logging; lifespan migration. *(O1–O4, O6, R10)*
+4. **collector: ingest hardening** — body-size + batch caps (413/400), per-event error tolerance, `ts` clamp, sensor_id/interface caps, server-side error logging, optional `DASHBOARD_TOKEN` gate. *(S2, S3, S5, S9)*
+5. **collector: query fixes** — activity subquery rewrite + memberships window. *(R8, R9)*
+6. **sensor: reliability** — bounded queue with drop counting, requeue-on-failure with 401 handling, per-packet parse guard, heartbeat with self-reported stats, graceful final flush, friendly missing-env errors. *(R1–R4, O5)*
+7. **unifi: TLS** — `UNIFI_VERIFY` / `UNIFI_CA_BUNDLE` opt-in verification + startup warning. *(S4)*
+8. **UI** — progressive-disclosure layout, header health strip, split/visibility-aware polling, catalog filter + hide-stale toggle, XSS scheme fix. *(U1–U5)*
+9. **deploy** — collector `HEALTHCHECK`; compose healthchecks, `cap_drop`/`cap_add`/`no-new-privileges`/`read_only` for sensor, new env vars documented in both compose files. *(O1, S6, S7)*
+10. **tests** — collector ingest tolerance/clamp/caps/token gate, housekeeping pruning, sensor queue/requeue/parse-guard; run full suite + live smoke test + browser UI check.
+11. **docs** — README (new env vars, endpoints, hardening notes) + TESTING.md.
+
+Then: re-review the branch with a usability focus (live smoke test + browser walkthrough).
+
+## Out of scope (noted, not changed)
+
+- CI action SHA pinning (maintainer call; S8).
+- Dashboard authentication beyond the optional token (LAN trust model is a documented design choice).
+- `:latest` image tag policy in compose (documented; SHA tags exist in CI).
