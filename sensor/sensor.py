@@ -12,9 +12,12 @@ Environment:
                     collector has SENSOR_TOKEN set     (optional)
     BATCH_SECONDS   flush interval                   (default: 2)
     BATCH_MAX       max events per flush             (default: 500)
+    QUEUE_MAX       max events buffered; oldest dropped when the
+                    collector is unreachable          (default: 10000)
+    HEARTBEAT_SECONDS  idle liveness ping interval   (default: 30)
 """
 
-import json
+import logging
 import os
 import signal
 import socket
@@ -22,15 +25,21 @@ import struct
 import sys
 import threading
 import time
+from collections import deque
 
 import requests
 from dnslib import DNSRecord, QTYPE, RCODE
+
+log = logging.getLogger("mdns.sensor")
 
 COLLECTOR_URL = os.environ["COLLECTOR_URL"].rstrip("/")
 INTERFACE = os.environ["INTERFACE"]
 SENSOR_ID = os.environ.get("SENSOR_ID") or socket.gethostname()
 BATCH_SECONDS = float(os.environ.get("BATCH_SECONDS", "2"))
 BATCH_MAX = int(os.environ.get("BATCH_MAX", "500"))
+QUEUE_MAX = int(os.environ.get("QUEUE_MAX", "10000"))
+HEARTBEAT_SECONDS = float(os.environ.get("HEARTBEAT_SECONDS", "30"))
+MAX_BACKOFF_SECONDS = 60.0
 SENSOR_TOKEN = os.environ.get("SENSOR_TOKEN", "")
 _HEADERS = {"X-Sensor-Token": SENSOR_TOKEN} if SENSOR_TOKEN else {}
 
@@ -60,8 +69,9 @@ RECORD_ACTION = {
 }
 
 _running = True
-_queue = []
+_queue = deque()  # bounded by QUEUE_MAX; oldest dropped when full
 _lock = threading.Lock()
+_stats = {"dropped": 0, "parse_errors": 0, "sent": 0}
 
 
 def mac(b: bytes) -> str:
@@ -173,13 +183,17 @@ def parse_packet(data: bytes):
     offset = 14
     vlan = 0
     if ethertype == ETH_P_8021Q:
-        tci = struct.unpack("!H", data[14:16])[0]
+        if len(data) < offset + 4:  # truncated VLAN tag
+            return None
+        tci = struct.unpack("!H", data[offset : offset + 2])[0]
         vlan = tci & 0x0FFF
-        ethertype = struct.unpack("!H", data[16:18])[0]
-        offset = 18
+        ethertype = struct.unpack("!H", data[offset + 2 : offset + 4])[0]
+        offset += 4
 
     if ethertype == ETH_P_IP:
-        ihl = (data[offset] & 0x0F) * 4
+        if len(data) < offset + 20:  # truncated IPv4 header
+            return None
+        ihl = max((data[offset] & 0x0F) * 4, 20)
         proto = data[offset + 9]
         if proto not in (IPPROTO_UDP, IPPROTO_IGMP):
             return None
@@ -188,6 +202,8 @@ def parse_packet(data: bytes):
         dst_ip = socket.inet_ntoa(data[offset + 16 : offset + 20])
         udp = offset + ihl
     elif ethertype == ETH_P_IPV6:
+        if len(data) < offset + 40:  # truncated IPv6 header
+            return None
         proto = data[offset + 6]
         if proto not in (IPPROTO_UDP, IPPROTO_ICMPV6):
             return None
@@ -291,26 +307,110 @@ def parse_packet(data: bytes):
     }
 
 
-def flush():
-    while True:
-        time.sleep(BATCH_SECONDS)
-        with _lock:
-            batch, _queue[:] = _queue[:BATCH_MAX], _queue[BATCH_MAX:]
-        if not batch:
+def _take_batch() -> list:
+    with _lock:
+        return [_queue.popleft() for _ in range(min(len(_queue), BATCH_MAX))]
+
+
+def _requeue(batch: list):
+    """Put an unsent batch back at the front. When the queue is full the
+    newest events are dropped instead — when the collector is unreachable,
+    stale data is more valuable than fresh."""
+    with _lock:
+        for ev in reversed(batch):
+            if len(_queue) >= QUEUE_MAX:
+                _queue.pop()
+                _stats["dropped"] += 1
+            _queue.appendleft(ev)
+
+
+def _send(batch: list) -> str:
+    """POST one batch. Returns 'ok', 'retry' (transient — requeue and back
+    off) or 'drop' (the collector rejected the payload; retrying won't help)."""
+    try:
+        r = requests.post(
+            f"{COLLECTOR_URL}/api/events",
+            json={"sensor_id": SENSOR_ID, "interface": INTERFACE, "events": batch},
+            headers=_HEADERS,
+            timeout=10,
+        )
+    except requests.RequestException as e:
+        log.warning("flush failed (%d events buffered for retry): %s", len(batch), e)
+        return "retry"
+    if 400 <= r.status_code < 500:
+        log.warning("collector rejected batch (%d), dropping %d events: %s",
+                    r.status_code, len(batch), r.text[:200])
+        return "drop"
+    if r.status_code >= 500:
+        log.warning("collector 5xx (%d), buffering %d events for retry",
+                    r.status_code, len(batch))
+        return "retry"
+    _stats["sent"] += len(batch)
+    return "ok"
+
+
+def _send_heartbeat():
+    """Idle liveness ping so the collector can tell an idle sensor from a dead one."""
+    try:
+        requests.post(
+            f"{COLLECTOR_URL}/api/heartbeat",
+            json={"sensor_id": SENSOR_ID, "interface": INTERFACE},
+            headers=_HEADERS,
+            timeout=5,
+        )
+    except requests.RequestException as e:
+        log.debug("heartbeat failed: %s", e)
+
+
+def flush_loop():
+    """Ship queued batches until shutdown. Failed batches go back on the queue
+    and retry with exponential backoff (capped). When idle, a heartbeat is
+    sent every HEARTBEAT_SECONDS so the collector can see sensor liveness."""
+    backoff = 0.0
+    last_beat = time.time()
+    while _running or _queue:
+        if backoff > 0:
+            time.sleep(backoff)
+        batch = _take_batch() if _queue else []
+        if batch:
+            outcome = _send(batch)
+            if outcome == "retry":
+                _requeue(batch)
+                backoff = min(backoff * 2 or BATCH_SECONDS, MAX_BACKOFF_SECONDS)
+            else:
+                backoff = 0.0
             continue
-        try:
-            requests.post(
-                f"{COLLECTOR_URL}/api/events",
-                json={"sensor_id": SENSOR_ID, "interface": INTERFACE, "events": batch},
-                headers=_HEADERS,
-                timeout=10,
-            )
-        except Exception as e:
-            print(f"[sensor] flush failed ({len(batch)} events dropped): {e}", file=sys.stderr)
+        # nothing to send: idle tick, heartbeat when due
+        backoff = 0.0
+        wait = min(BATCH_SECONDS, max(0.05, HEARTBEAT_SECONDS - (time.time() - last_beat)))
+        time.sleep(wait)
+        if time.time() - last_beat >= HEARTBEAT_SECONDS:
+            last_beat = time.time()
+            _send_heartbeat()
+
+
+def drain_final(timeout_s: float = 15.0):
+    """Synchronous shutdown flush: retry the remaining queue with a hard
+    deadline so a clean stop doesn't lose the last batch."""
+    deadline = time.time() + timeout_s
+    backoff = 0.5
+    while _queue and time.time() < deadline:
+        batch = _take_batch()
+        if not batch:
+            break
+        if _send(batch) == "retry":
+            _requeue(batch)
+            time.sleep(backoff)
+            backoff = min(backoff * 2, 2.0)
+    if _queue:
+        log.warning("final flush gave up with %d events still queued", len(_queue))
 
 
 def main():
-    print(f"[sensor] id={SENSOR_ID} iface={INTERFACE} collector={COLLECTOR_URL}")
+    global _running
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    log.info("sensor id=%s iface=%s collector=%s queue_max=%d heartbeat=%ss",
+             SENSOR_ID, INTERFACE, COLLECTOR_URL, QUEUE_MAX, HEARTBEAT_SECONDS)
     try:
         s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(ETH_P_ALL))
         s.bind((INTERFACE, 0))
@@ -319,11 +419,16 @@ def main():
     except OSError as e:
         sys.exit(f"[sensor] cannot open {INTERFACE}: {e}")
 
-    threading.Thread(target=flush, daemon=True).start()
+    flusher = threading.Thread(target=flush_loop, name="flush", daemon=True)
+    flusher.start()
 
     def stop(*_):
         global _running
         _running = False
+        try:
+            s.close()  # unblock recvfrom so the capture loop exits promptly
+        except OSError:
+            pass
 
     signal.signal(signal.SIGINT, stop)
     signal.signal(signal.SIGTERM, stop)
@@ -334,15 +439,34 @@ def main():
             data, _ = s.recvfrom(65535)
         except OSError:
             break
-        ev = parse_packet(data)
+        try:
+            ev = parse_packet(data)
+        except Exception:
+            # a malformed/truncated frame must never kill the capture loop
+            _stats["parse_errors"] += 1
+            if _stats["parse_errors"] <= 5 or _stats["parse_errors"] % 100 == 0:
+                log.warning("unparseable frame (%d total so far)", _stats["parse_errors"])
+            continue
         if ev is None:
             continue
         ev["ts"] = time.time()
         with _lock:
+            if len(_queue) >= QUEUE_MAX:
+                _queue.popleft()  # drop oldest when the buffer is full
+                _stats["dropped"] += 1
             _queue.append(ev)
         seen += 1
         if seen % 500 == 0:
-            print(f"[sensor] captured {seen} mDNS packets")
+            log.info("captured %d mDNS packets (%d queued, %d dropped, %d parse errors)",
+                     seen, len(_queue), _stats["dropped"], _stats["parse_errors"])
+
+    # Shutdown: let the flush thread finish, then drain what's left
+    # synchronously so a clean stop doesn't lose the last batch.
+    _running = False
+    flusher.join(timeout=5)
+    drain_final()
+    log.info("sensor stopped: %d packets captured, %d sent, %d dropped, %d parse errors",
+             seen, _stats["sent"], _stats["dropped"], _stats["parse_errors"])
 
 
 if __name__ == "__main__":
