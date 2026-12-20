@@ -91,3 +91,55 @@ Then: re-review the branch with a usability focus (live smoke test + browser wal
 - CI action SHA pinning (maintainer call; S8).
 - Dashboard authentication beyond the optional token (LAN trust model is a documented design choice).
 - `:latest` image tag policy in compose (documented; SHA tags exist in CI).
+
+## Remediation status — branch `fix/housekeeping-ui-security`
+
+All findings are addressed on this branch except where noted below. Verification:
+**24/24 tests pass** (`test_parsers.py`, `test_sensor_reliability.py`,
+`test_unifi_tls.py`); `pip-audit` with full dependency resolution is **clean** for
+both requirements files; a **live smoke test** against a seeded collector and a
+**real-browser walkthrough** of the reworked dashboard passed.
+
+Commits (oldest → newest): `fb36bf7` review · `b07034c` dependency bumps ·
+`2364533` collector housekeeping + ingest hardening · `070a6bd` sensor reliability ·
+`4772d67` security hardening · `8db54fb` dashboard rework.
+
+| id | status | where / note |
+|----|--------|--------------|
+| S1 | fixed | `8db54fb` `safeUrl()` http(s)-only allowlist; non-http(s) LOCATION renders as plain text. |
+| S2 | fixed | `2364533` ingest body-size + batch caps (413/400), per-event tolerance, id/interface length caps. |
+| S3 | fixed | `2364533` `_clamp_ts()` clamps future `ts` to now+300s. |
+| S4 | fixed | `4772d67` TLS verification ON by default; `UNIFI_TLS_VERIFY` / `UNIFI_CA_BUNDLE` opt-out with a one-time warning; actionable errors; 7 TLS tests. |
+| S5 | fixed | `2364533` opt-in `DASHBOARD_TOKEN` gates `/api/*` (`/healthz` + static exempt), `hmac.compare_digest`. |
+| S6 | fixed | `4772d67` sensor image non-root (uid 1000); compose `cap_drop: ALL` + `cap_add: NET_RAW` + `no-new-privileges`. |
+| S7 | fixed | `4772d67` compose healthcheck (`/healthz`), `cap_drop`, `no-new-privileges`; both compose files byte-identical. |
+| S8 | deferred | CI action SHA pinning left to maintainers (see Out of scope). |
+| S9 | fixed | `2364533` ingest errors logged server-side; 500 responses no longer leak `str(e)`. |
+| S10 | fixed | `b07034c` `requests==2.34.2`, `fastapi==0.133.1`, `uvicorn==0.54.0`, `dnslib==0.9.26`. Full dep-resolved `pip-audit` clean — fastapi 0.133.1 resolves **starlette 1.9.0**, clearing the 8 starlette PYSECs from the original finding. The plan's `fastapi==0.168.3` target was superseded by `0.133.1`, the pin verified against the live app + test suite; both audit clean. |
+| R1–R4 | fixed | `070a6bd` bounded deque queue (drop-oldest + counter), requeue-on-failure (4xx drop / 5xx+network retry, capped backoff), per-packet parse guard, graceful `drain_final` on shutdown, 30s heartbeat. 10 new tests. |
+| R5 | fixed | `2364533` background housekeeping (startup + hourly): prunes event tables by `ts` and catalog tables (`services`/`hosts`/`upnp_devices`) by `last_seen` on the same `RETENTION_HOURS` window; gone services age out 1h after goodbye; `VACUUM` when freelist > 25% of pages; `last_seen` + composite indexes. (Plan's separate `CATALOG_RETENTION_HOURS` / `VACUUM_AFTER_MB` were simplified to one retention window + a freelist-ratio threshold.) |
+| R6 | fixed | `2364533` `PRAGMA busy_timeout=5000` on every connection. |
+| R7 | fixed | `2364533` `db()` guards an empty dirname. |
+| R8 | fixed | `2364533` `/api/activity` rewritten with a window-function `row_number()` cap (3 per packet); `(src_ip, ts)` indexes added. |
+| R9 | fixed | `2364533` memberships windowed; `(src_mac, ts)` + igmp indexes added. |
+| R10 | fixed | `2364533` `sensors` registry upserted on heartbeat; `/api/summary` reads it. |
+| O1 | fixed | `2364533` `/healthz` (auth-exempt) + compose healthcheck. |
+| O2 | fixed | `070a6bd`+`2364533` sensor heartbeat (30s) → `sensors` registry; dashboard health strip with per-sensor online/warn/offline dots. |
+| O3 | fixed | `2364533` `/api/status` (db size, retention, housekeeping state, sensors, UniFi). |
+| O4 | fixed | `070a6bd`+`2364533` `logging` throughout sensor + collector. |
+| O5 | **partial** | Liveness is reported (heartbeat → health-strip dots). The sensor's drop / queue-depth / parse-error counters are logged locally but **not yet** shipped in the heartbeat or shown in the dashboard. See follow-up. |
+| O6 | **deferred** | Housekeeping still starts via `@app.on_event("startup")` as a daemon thread (dies with the process), not a lifespan context manager. Functionally clean; Low/Info cosmetic. |
+| U1–U5 | fixed | `8db54fb` progressive disclosure (Traffic / Alerts / Service catalog always visible; 5 collapsible sections, state persisted to localStorage); header health strip; fast 5s / slow 15s polling paused when the tab is hidden; catalog text filter + hide-stale/gone toggle + live count badge; `safeUrl()` scheme allowlist (= S1). |
+
+### Follow-ups (not blocking)
+
+- **O5** — ship the sensor's `queued` / `dropped` / `parse_errors` counters in the
+  heartbeat, store them on the `sensors` table (guarded `ALTER TABLE` for existing
+  DBs), and surface them as a health-strip tooltip. Turns the liveness dot into a
+  liveness + health indicator.
+- **O6** — migrate startup to a lifespan context manager if the `on_event`
+  deprecation warning ever matters; the daemon thread already dies cleanly with
+  the process.
+- **Docker runtime** — non-root sensor + `NET_RAW` capture and the collector
+  healthcheck could not be validated on this host (no Docker daemon); validate on
+  the target Synology host before relying on them in production.
