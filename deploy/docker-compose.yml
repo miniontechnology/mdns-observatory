@@ -20,8 +20,23 @@ services:
       - collector-data:/data
     environment:
       CHATTY_PPS: "5"          # src sustaining >5 pps over a minute is flagged
-      RETENTION_HOURS: "72"
+      RETENTION_HOURS: "72"    # auto-housekeeping: events older than this are purged
       # SENSOR_TOKEN: ""       # optional shared secret; must match on sensors
+      # --- optional UniFi controller enrichment (see collector/unifi.py) ---
+      # UNIFI_HOST: "https://192.168.1.1"
+      # UNIFI_API_KEY: ""
+      # UNIFI_CA_BUNDLE: ""       # CA bundle to trust for a self-signed controller
+      # UNIFI_TLS_VERIFY: "true"  # "false" disables TLS verification (insecure)
+    cap_drop:
+      - ALL                    # collector needs no capabilities (binds 8053 > 1024)
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8053/healthz', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
 
   sensor:
     image: ghcr.io/miniontechnology/mdns-observatory-sensor:latest
@@ -29,11 +44,26 @@ services:
     container_name: mdns-sensor
     restart: unless-stopped
     network_mode: host        # sees the host's LAN interface + multicast traffic
+    # The image runs as non-root (uid 1000). AF_PACKET capture needs CAP_NET_RAW,
+    # granted here explicitly; every other capability is dropped. If your runtime
+    # rejects this, relax cap_drop — do not simply revert to running as root.
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_RAW
+    security_opt:
+      - no-new-privileges:true
     environment:
       COLLECTOR_URL: "http://127.0.0.1:8053"   # set to http://<synology-ip>:8053 if collector runs elsewhere
       INTERFACE: "eth0"        # Synology primary LAN interface (ovs_eth0 on bond setups)
       SENSOR_ID: "synology"
       # SENSOR_TOKEN: ""
+      # QUEUE_MAX: "10000"         # bounded event queue; oldest dropped when full
+      # HEARTBEAT_SECONDS: "30"    # liveness ping to the collector
+
+# The sensor has no HTTP endpoint of its own; its liveness is reported to the
+# collector via /api/heartbeat and shown on the dashboard (/api/status), so no
+# container healthcheck is defined here.
 
 volumes:
   collector-data:

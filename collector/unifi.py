@@ -23,12 +23,18 @@ Environment:
     UNIFI_PASS          local account password             (optional)
     UNIFI_SITE          site slug or display name          (default: default)
     UNIFI_POLL_SECONDS  poll interval                      (default: 60)
+    UNIFI_CA_BUNDLE     PEM bundle to trust for the controller's cert (optional;
+                        keeps TLS verification ON — the secure way to handle a
+                        self-signed controller)
+    UNIFI_TLS_VERIFY    "false" disables controller TLS verification (default:
+                        true). Insecure — credentials travel unverified.
 
 Everything is a no-op when no credentials are configured.
 """
 
 import http.cookiejar
 import json
+import logging
 import os
 import ssl
 import threading
@@ -43,6 +49,19 @@ UNIFI_PASS = os.environ.get("UNIFI_PASS", "")
 UNIFI_SITE = os.environ.get("UNIFI_SITE", "default")
 POLL_SECONDS = float(os.environ.get("UNIFI_POLL_SECONDS", "60"))
 
+# TLS verification for the controller connection is ON by default. UniFi
+# controllers ship self-signed certs, so either point UNIFI_CA_BUNDLE at the
+# controller's CA (keeps verification on — preferred), or set
+# UNIFI_TLS_VERIFY=false to disable it (insecure: the API key / login
+# credentials then travel unverified).
+UNIFI_TLS_VERIFY = (
+    os.environ.get("UNIFI_TLS_VERIFY", "true").strip().lower()
+    not in ("0", "false", "no", "off")
+)
+UNIFI_CA_BUNDLE = os.environ.get("UNIFI_CA_BUNDLE", "")
+_tls_warned = False
+log = logging.getLogger("mdns.unifi")
+
 _cache = {"by_mac": {}, "by_ip": {}, "updated": 0.0, "count": 0, "error": None,
           "site": None, "opener": None, "mode": None}
 _lock = threading.Lock()
@@ -53,11 +72,37 @@ def enabled() -> bool:
 
 
 def _ssl_ctx():
-    # Controllers ship self-signed certs; this is read-only telemetry.
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    return ctx
+    """TLS context for the controller connection.
+
+    Verifies by default. UniFi controllers ship self-signed certs, so either:
+      - point UNIFI_CA_BUNDLE at the controller's CA/cert (verification stays
+        ON — the secure way to handle a self-signed controller), or
+      - set UNIFI_TLS_VERIFY=false to disable verification (insecure: the API
+        key / login credentials then travel unverified — not recommended).
+    """
+    global _tls_warned
+    if not UNIFI_TLS_VERIFY:
+        # Verification is explicitly off: don't load a CA bundle at all, so a
+        # stale/bad UNIFI_CA_BUNDLE can't break the disabled-verification path.
+        if not _tls_warned:
+            log.warning("UNIFI_TLS_VERIFY=false — controller TLS verification "
+                        "DISABLED; API key / login credentials travel unverified")
+            _tls_warned = True
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        return ctx
+    try:
+        return ssl.create_default_context(cafile=UNIFI_CA_BUNDLE or None)
+    except OSError as e:
+        # Almost always a missing/unreadable UNIFI_CA_BUNDLE. Fail loudly with
+        # an actionable message (still an OSError, so it fails closed) instead
+        # of a bare "[Errno 2]" that gives the operator nothing to act on.
+        target = repr(UNIFI_CA_BUNDLE) if UNIFI_CA_BUNDLE else "the system CA bundle"
+        raise OSError(
+            f"could not load TLS CA bundle ({target}): {e}. Fix the path, or set "
+            "UNIFI_TLS_VERIFY=false to disable verification."
+        ) from e
 
 
 def _get(url, opener=None):
@@ -195,8 +240,12 @@ def _poll():
                      "updated": time.time(), "count": len(clients), "error": None}
                 )
         except Exception as e:
+            msg = str(e)
+            if "CERTIFICATE_VERIFY_FAILED" in msg or "certificate verify failed" in msg.lower():
+                msg += (" (set UNIFI_CA_BUNDLE to your controller's CA to keep "
+                        "verification on, or UNIFI_TLS_VERIFY=false to disable it)")
             with _lock:
-                _cache["error"] = str(e)
+                _cache["error"] = msg
         time.sleep(POLL_SECONDS)
 
 

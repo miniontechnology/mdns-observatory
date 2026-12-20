@@ -155,6 +155,7 @@
 
 <script>
 const esc = s => (s ?? "").toString().replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const safeUrl = u => { const s = (u ?? "").toString().trim(); return /^https?:\/\//i.test(s) ? s : ""; };
 const nm = (c, fb) => c && c.name ? `${esc(c.name)} <span class="muted">${c.ap ? '@ '+esc(c.ap)+' ' : ''}(${esc(fb)})</span>` : esc(fb);
 const ago = t => { const s = Date.now()/1000 - t;
   return s < 60 ? `${s|0}s ago` : s < 3600 ? `${s/60|0}m ago` : s < 86400 ? `${s/3600|0}h ago` : `${s/86400|0}d ago`; };
@@ -245,7 +246,7 @@ async function refresh() {
     document.querySelector('#upnp').innerHTML = up.devices.map(d => `<tr class="${d.bye ? 'gone' : ''}">
       <td class="wrap mono">${d.client ? nm(d.client, d.usn) : esc(d.usn)}${d.bye ? ' <span class="pill gone">byebye</span>' : ''}<br><span class="muted mono">${esc(d.src_ip)} · ${esc(d.server || '')}</span></td>
       <td class="wrap mono muted">${d.sts.map(esc).join('<br>')}</td>
-      <td class="wrap mono muted">${d.location ? `<a href="${esc(d.location)}" style="color:var(--accent)">${esc(d.location)}</a>` : ''}</td>
+      <td class="wrap mono muted">${d.location ? (safeUrl(d.location) ? `<a href="${esc(safeUrl(d.location))}" style="color:var(--accent)">${esc(d.location)}</a>` : `<span class="muted" title="non-http(s) LOCATION — link disabled">${esc(d.location)}</span>`) : ''}</td>
       <td class="muted">${ago(d.last_seen)}</td></tr>`).join('')
       || '<tr><td colspan="4" class="muted">no UPnP devices seen yet</td></tr>';
 
