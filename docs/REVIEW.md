@@ -151,6 +151,37 @@ Verification: 24/24 unit tests plus a 17-check live smoke test (auth gate, inges
 exemption while the dashboard credential is set, reflectors aggregate, non-ASCII
 credential 401-not-500) all pass.
 
+### Per-host troubleshooting drill-down (post re-review)
+
+mDNS troubleshooting almost always starts from a *device* — "why can't I see this
+Chromecast?", "what is this IP flooding the VLAN?", "is this host the reflector?",
+"who is announcing this name?", "did this device depart cleanly?" — but every panel
+in the dashboard answers a different slice of that, so diagnosing one host meant
+cross-referencing Talkers, Activity, IGMP, SSDP/UPnP, Goodbyes and Alerts by hand.
+The data was all there (every event table carries `src_ip`/`src_mac`/`vlan`/`ts`
+with `(src_ip, ts)`-leading indexes); it was just not exposed per host.
+
+- **`GET /api/host?ip=|mac=&minutes=`** (`collector/app.py`) aggregates one device's
+  whole footprint in one call: all-time profile (volume, queries/responses, avg TTL
+  + `ttl_not_255` reflector signal, VLAN spread, first/last-seen bookends), the
+  window's counters, top names queried/answered, IGMP/SSDP/goodbye activity, the
+  last 25 packets, and any alerts whose detail mentions the host. `cond` is one of
+  two fixed column literals (never user input) with bound values; MAC match is
+  case-insensitive (`LOWER(src_mac)`) so either stored spelling resolves. UniFi
+  enrichment is a free in-memory lookup.
+- **Dashboard**: every IP/MAC identifier in Talkers, Activity, IGMP, Memberships,
+  Reflectors, Service catalog, UPnP, SSDP and Goodbyes is now a clickable
+  `.hostlink` that opens a modal drill-down fed by `/api/host`. One delegated click
+  handler; the modal closes on ✕, backdrop click, or Escape. No new dependencies —
+  still zero-build vanilla JS.
+- **Tests**: `tests/test_host_endpoint.py` (7 contract tests) pins the endpoint —
+  profile/counters, case-insensitive MAC lookup, empty-not-error for unknown IPs,
+  TTL-anomaly alert surfacing, goodbye capture, and window limiting.
+
+Verification: 31/31 unit tests pass; the drill-down was exercised end-to-end in a
+real browser (click IP → modal with profile + top names + recent packets + related
+alerts; click MAC → resolves; Escape/✕/backdrop close).
+
 ### Follow-ups (not blocking)
 
 - **O5** — ship the sensor's `queued` / `dropped` / `parse_errors` counters in the

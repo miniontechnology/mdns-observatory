@@ -895,6 +895,100 @@ def reflector_sources():
     return {"sources": [{**dict(r), "client": unifi.lookup(mac=r["src_mac"])} for r in rows]}
 
 
+@app.get("/api/host")
+def host_detail(ip: str = "", mac: str = "", minutes: int = Query(1440, ge=1, le=10080)):
+    """Per-host drill-down: one device's whole mDNS footprint in a single view.
+
+    mDNS troubleshooting almost always starts from a device — "why can't I see
+    this Chromecast?", "what is this IP flooding the VLAN?", "is this host the
+    reflector?" — and answering that today means cross-referencing the talkers,
+    activity, IGMP, SSDP and alerts panels by hand. This aggregates everything
+    the collector has seen from one src_ip/src_mac: an all-time profile with
+    first/last-seen bookends, windowed activity counters, the top names it
+    queried and answered, IGMP/SSDP/goodbye activity, recent packets and the
+    alerts that mention this host. `cond` is one of two fixed column literals
+    (never user input); every value is a bound parameter, so the dynamic WHERE
+    is not injectable.
+    """
+    ip = (ip or "").strip()
+    mac = (mac or "").strip().lower()
+    if not ip and not mac:
+        return JSONResponse({"ok": False, "error": "ip or mac required"}, status_code=400)
+    # MAC match is case-insensitive: sensors may store either case, and the
+    # dashboard passes back the stored spelling. MAC lookups scan regardless
+    # (the packets index leads on src_ip), so LOWER() costs nothing here.
+    cond = "src_ip = ?" if ip else "LOWER(src_mac) = ?"
+    val = ip or mac
+    c = db()
+    since = time.time() - minutes * 60
+    wcond = cond + " AND ts > ?"
+    wp = (val, since)
+
+    # All-time profile + bookends (COUNT(*) always returns a row; MIN/MAX(ts)
+    # and AVG are NULL when the host has no packets yet).
+    prof = c.execute(
+        "SELECT COUNT(*) total, COALESCE(SUM(is_response),0) responses,"
+        " COUNT(*) - COALESCE(SUM(is_response),0) queries,"
+        " ROUND(AVG(ip_ttl),1) avg_ttl, COALESCE(SUM(ip_ttl != 255),0) ttl_not_255,"
+        " MIN(ts) first_seen, MAX(ts) last_seen, COUNT(DISTINCT vlan) vlans"
+        " FROM packets WHERE " + cond, (val,)).fetchone()
+    # Identities: every IP/MAC/VLAN combination this host has been seen on.
+    ident = c.execute(
+        "SELECT src_ip, src_mac, GROUP_CONCAT(DISTINCT vlan) vlans, COUNT(*) n"
+        " FROM packets WHERE " + cond + " GROUP BY src_ip, src_mac ORDER BY n DESC LIMIT 8",
+        (val,)).fetchall()
+    # Windowed activity counters + top names.
+    act = c.execute(
+        "SELECT COUNT(*) pkts, COALESCE(SUM(is_response),0) responses,"
+        " COUNT(*) - COALESCE(SUM(is_response),0) queries FROM packets WHERE " + wcond,
+        wp).fetchone()
+    top_q = c.execute(
+        "SELECT name, COUNT(*) n FROM questions WHERE " + wcond +
+        " GROUP BY name ORDER BY n DESC LIMIT 8", wp).fetchall()
+    top_a = c.execute(
+        "SELECT name, COUNT(*) n FROM answers WHERE " + wcond +
+        " GROUP BY name ORDER BY n DESC LIMIT 8", wp).fetchall()
+    igmp = c.execute("SELECT COUNT(*) n FROM igmp_events WHERE " + wcond, wp).fetchone()["n"]
+    ssdp = c.execute("SELECT COUNT(*) n FROM ssdp_events WHERE " + wcond, wp).fetchone()["n"]
+    goodbyes = c.execute(
+        "SELECT proto, what, COUNT(*) n FROM goodbyes WHERE " + wcond +
+        " GROUP BY proto, what ORDER BY n DESC LIMIT 8", wp).fetchall()
+    recent = c.execute(
+        "SELECT ts, vlan, src_ip, is_response, ip_ttl FROM packets WHERE " + wcond +
+        " ORDER BY ts DESC LIMIT ?", wp + (25,)).fetchall()
+
+    # Related alerts: alerts() embeds src_ip/src_mac inside its detail strings.
+    # Token-match the host so e.g. 192.168.1.1 does not match 192.168.1.10.
+    related = []
+    for a in alerts()["alerts"]:
+        d = a["detail"]
+        toks = d.replace("(", " ").replace(")", " ").replace(",", " ").replace("/", " ").split()
+        hit = (bool(ip) and any(t.strip(".:") == ip for t in toks)) or \
+              (bool(mac) and mac in d.lower())
+        if hit:
+            related.append(a)
+
+    primary_ip = (ident[0]["src_ip"] if ident else ip) or None
+    primary_mac = (ident[0]["src_mac"] if ident else mac) or None
+    client = unifi.lookup(mac=primary_mac, ip=primary_ip)
+    return {
+        "ip": primary_ip,
+        "mac": primary_mac,
+        "client": client,
+        "window_minutes": minutes,
+        "all_time": dict(prof) if prof else {},
+        "window": dict(act) if act else {},
+        "identities": [dict(r) for r in ident],
+        "igmp_events": igmp,
+        "ssdp_events": ssdp,
+        "top_queried": [dict(r) for r in top_q],
+        "top_answered": [dict(r) for r in top_a],
+        "goodbyes": [dict(r) for r in goodbyes],
+        "recent": [dict(r) for r in recent],
+        "alerts": related,
+    }
+
+
 # ---------- dashboard ----------
 
 STATIC = os.path.join(os.path.dirname(__file__), "static")
