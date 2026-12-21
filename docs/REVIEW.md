@@ -8,7 +8,7 @@ by design on a trusted LAN (README states this). Severity is relative to that mo
 ## Verified strengths
 
 - All SQL is parameterized; no injection found in any endpoint.
-- `SENSOR_TOKEN` compared with `hmac.compare_digest` (constant time).
+- Auth secrets compared in constant time — originally `hmac.compare_digest`, hardened to `_secret_eq` (UTF-8 byte compare) during re-review so a non-ASCII credential fails closed with a clean 401 instead of a 500.
 - Collector image runs non-root (uid 1000); CI permissions scoped to
   `contents: read` + `packages: write`; dependency pins are exact (`==`).
 - Dashboard escapes HTML entities via `esc()` on every interpolated field
@@ -27,7 +27,7 @@ by design on a trusted LAN (README states this). Severity is relative to that mo
 | S2 | Medium | **Unbounded, unvalidated ingest.** `POST /api/events` has no body-size limit and no batch cap; one malformed event (`g["group"]`, `q["name"]`, `a["ttl"]` KeyErrors) rolls back the *whole batch* (500) and the sensor then drops it entirely — a data-loss amplifier. A giant body can stall the single write lock. | Body-size cap, batch-size cap, per-event error tolerance (skip bad event, count errors), `sensor_id`/`interface` length caps. |
 | S3 | Low | **Client-controlled timestamps.** `ts` comes from the sensor unvalidated; a future `ts` makes rows immortal (retention never prunes them) and skews charts. | Clamp future timestamps to `now + skew` at ingest; count clamps. |
 | S4 | Medium | **UniFi TLS verification unconditionally off.** `unifi.py::_ssl_ctx()` sets `CERT_NONE` + `check_hostname=False` for *all* controller traffic, including the login POST that carries `UNIFI_USER`/`UNIFI_PASS` — a MITM can harvest controller credentials. Documented tradeoff (self-signed UDM certs), but credentials make it worse than "read-only telemetry". | Opt-in verification: `UNIFI_VERIFY=true` + `UNIFI_CA_BUNDLE=/path/ca.pem`; loud startup warning while unverified. Default unchanged (self-signed UDM keeps working). |
-| S5 | Low (documented tradeoff) | **No auth on dashboard/API.** `SENSOR_TOKEN` guards ingest only; anyone on the LAN can read all telemetry and the dashboard. README documents LAN-only trust. | Optional `DASHBOARD_TOKEN` (off by default, backward compatible): gates `/api/*` (except `/healthz`, `/api/events`) via `X-Dashboard-Token` header or `?token=*** Dashboard prompts once on 401 and stores it in localStorage. |
+| S5 | Low (documented tradeoff) | **No auth on dashboard/API.** `SENSOR_TOKEN` guards ingest only; anyone on the LAN can read all telemetry and the dashboard. README documents LAN-only trust. | Optional `DASHBOARD_TOKEN` (off by default, backward compatible): gates `/api/*` except `/healthz`, static assets, and the sensor ingest paths (`/api/events`, `/api/heartbeat`). The dashboard reads the credential from the URL query once, keeps it in `sessionStorage`, and forwards it as an `X-Dashboard-Token` header (keeps it out of access logs). Compare hardened to `_secret_eq` on re-review. |
 | S6 | Low | **Sensor container runs as root.** Needs `NET_RAW` for AF_PACKET, but nothing else needs root. | `cap_drop: [ALL]` + `cap_add: [NET_RAW]` + `no-new-privileges` in compose. |
 | S7 | Low | **Compose lacks hardening/healthchecks.** No `cap_drop`, `no-new-privileges`, `read_only`, or healthchecks; images pinned to `:latest` only (CI also pushes SHA tags). | Add hardening + healthchecks to both compose files; document SHA-tag pinning. |
 | S8 | Info | CI actions pinned to major tags (`@v4`), not SHAs. | Note only; SHA pinning is a maintainer call. |
@@ -102,7 +102,7 @@ both requirements files; a **live smoke test** against a seeded collector and a
 
 Commits (oldest → newest): `fb36bf7` review · `b07034c` dependency bumps ·
 `2364533` collector housekeeping + ingest hardening · `070a6bd` sensor reliability ·
-`4772d67` security hardening · `8db54fb` dashboard rework.
+`4772d67` security hardening · `8db54fb` dashboard rework · `fcc3f6f` re-review remediation (auth hardening, ingest exemption, housekeeping error surfacing, UI polish).
 
 | id | status | where / note |
 |----|--------|--------------|
@@ -110,7 +110,7 @@ Commits (oldest → newest): `fb36bf7` review · `b07034c` dependency bumps ·
 | S2 | fixed | `2364533` ingest body-size + batch caps (413/400), per-event tolerance, id/interface length caps. |
 | S3 | fixed | `2364533` `_clamp_ts()` clamps future `ts` to now+300s. |
 | S4 | fixed | `4772d67` TLS verification ON by default; `UNIFI_TLS_VERIFY` / `UNIFI_CA_BUNDLE` opt-out with a one-time warning; actionable errors; 7 TLS tests. |
-| S5 | fixed | `2364533` opt-in `DASHBOARD_TOKEN` gates `/api/*` (`/healthz` + static exempt), `hmac.compare_digest`. |
+| S5 | fixed | `2364533` opt-in `DASHBOARD_TOKEN` gates `/api/*`; `/healthz`, static, and the sensor ingest paths (`/api/events`, `/api/heartbeat`) are exempt so enabling it cannot break sensors (`fcc3f6f`). The dashboard reads the credential from the URL query into `sessionStorage` and forwards it as an `X-Dashboard-Token` header. Constant-time compare hardened to `_secret_eq` (UTF-8 bytes) in `fcc3f6f` — a non-ASCII credential now returns a clean 401 instead of a 500. |
 | S6 | fixed | `4772d67` sensor image non-root (uid 1000); compose `cap_drop: ALL` + `cap_add: NET_RAW` + `no-new-privileges`. |
 | S7 | fixed | `4772d67` compose healthcheck (`/healthz`), `cap_drop`, `no-new-privileges`; both compose files byte-identical. |
 | S8 | deferred | CI action SHA pinning left to maintainers (see Out of scope). |
@@ -121,8 +121,8 @@ Commits (oldest → newest): `fb36bf7` review · `b07034c` dependency bumps ·
 | R6 | fixed | `2364533` `PRAGMA busy_timeout=5000` on every connection. |
 | R7 | fixed | `2364533` `db()` guards an empty dirname. |
 | R8 | fixed | `2364533` `/api/activity` rewritten with a window-function `row_number()` cap (3 per packet); `(src_ip, ts)` indexes added. |
-| R9 | fixed | `2364533` memberships windowed; `(src_mac, ts)` + igmp indexes added. |
-| R10 | fixed | `2364533` `sensors` registry upserted on heartbeat; `/api/summary` reads it. |
+| R9 | partial | igmp indexes added (`2364533`): `ts`, `group_addr`, composite `(src_ip, group_addr, vlan)` covering the memberships GROUP BY; memberships rides the 15 s slow poll and retention bounds the table. The plan's `hours` window param was **not** added, and `(src_mac, ts)` indexes live on `packets`/`answers`, not `igmp_events` — the original row overstated both. |
+| R10 | fixed | `sensors` registry upserted on heartbeat (`2364533`) **and on every ingest batch** (re-review fix — a busy sensor no longer reads as offline); `/api/summary`'s unbounded `GROUP BY sensor_id` scan removed (dead payload); the registry is served by `/api/status`. |
 | O1 | fixed | `2364533` `/healthz` (auth-exempt) + compose healthcheck. |
 | O2 | fixed | `070a6bd`+`2364533` sensor heartbeat (30s) → `sensors` registry; dashboard health strip with per-sensor online/warn/offline dots. |
 | O3 | fixed | `2364533` `/api/status` (db size, retention, housekeeping state, sensors, UniFi). |
@@ -130,6 +130,26 @@ Commits (oldest → newest): `fb36bf7` review · `b07034c` dependency bumps ·
 | O5 | **partial** | Liveness is reported (heartbeat → health-strip dots). The sensor's drop / queue-depth / parse-error counters are logged locally but **not yet** shipped in the heartbeat or shown in the dashboard. See follow-up. |
 | O6 | **deferred** | Housekeeping still starts via `@app.on_event("startup")` as a daemon thread (dies with the process), not a lifespan context manager. Functionally clean; Low/Info cosmetic. |
 | U1–U5 | fixed | `8db54fb` progressive disclosure (Traffic / Alerts / Service catalog always visible; 5 collapsible sections, state persisted to localStorage); header health strip; fast 5s / slow 15s polling paused when the tab is hidden; catalog text filter + hide-stale/gone toggle + live count badge; `safeUrl()` scheme allowlist (= S1). |
+
+### Re-review round (usability + robustness, `fcc3f6f`)
+
+An independent re-review of the branch (fresh context) confirmed the fixes above
+and surfaced further issues, all addressed in `fcc3f6f`:
+
+| id | sev | finding | fix |
+|----|-----|---------|-----|
+| RR1 | High | The `DASHBOARD_TOKEN` gate 401'd sensor ingest (`/api/events`, `/api/heartbeat`), so enabling the dashboard credential silently broke every sensor — the sensor treats 4xx as "drop" and discards the batch. | Sensor ingest paths exempt from the dashboard middleware (`SENSOR_INGEST_PATHS`); ingest stays gated by the sensor credential only. Verified: ingest 200 with the dashboard credential set. |
+| RR2 | High | A busy sensor reads as offline — heartbeats starve under ingest load and liveness came only from heartbeats. | The `sensors` registry is upserted on every ingest batch as well as on heartbeat. |
+| RR3 | Med | Housekeeping failures were invisible and retried every cycle (silent growth + log spam). | Housekeeping error persisted into `/api/status` (`last_housekeeping.error`) and retries throttled. |
+| RR4 | Low | Dead hot-path payloads: `/api/status` `tables` COUNT(*) loop and `/api/summary` unbounded `GROUP BY sensor_id`, both unused by the UI. | Removed; sensor liveness sourced solely from the registry. |
+| RR5 | Low | `/api/reflectors` (suspected reflectors/proxies) implemented but never surfaced in the UI. | Wired into the Multicast section as a "Suspected reflectors / proxies" card. |
+| RR6 | Low | A dashboard credential passed in the URL query was not forwarded on subsequent fetches, so a reload 401'd. | Credential read once from the URL query into `sessionStorage`, forwarded as an `X-Dashboard-Token` header (keeps it out of access logs). |
+| RR7 | Low | A non-ASCII auth credential (operator env var or client header) 500'd every request instead of a clean 401 — `hmac.compare_digest` raises `TypeError` on non-ASCII `str` operands. | `_secret_eq()` constant-time UTF-8 byte compare at all four auth call sites; non-ASCII now 401s. Verified 401-not-500. |
+| RR8 | Low | UI polish: catalog table overflowed on narrow screens; timestamp showed time only; slow-panel refresh failures were silent. | `overflow-x:auto` on cards; full date+time stamp; a "details stale" pill on slow-refresh failure. |
+
+Verification: 24/24 unit tests plus a 17-check live smoke test (auth gate, ingest
+exemption while the dashboard credential is set, reflectors aggregate, non-ASCII
+credential 401-not-500) all pass.
 
 ### Follow-ups (not blocking)
 
