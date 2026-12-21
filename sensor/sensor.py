@@ -326,11 +326,17 @@ def _requeue(batch: list):
 
 def _send(batch: list) -> str:
     """POST one batch. Returns 'ok', 'retry' (transient — requeue and back
-    off) or 'drop' (the collector rejected the payload; retrying won't help)."""
+    off) or 'drop' (the collector rejected the payload; retrying won't help).
+
+    The batch carries the sensor's capture counters (``stats``) so the collector
+    can tell "the device went quiet" from "this sensor is dropping frames".
+    ``sent`` is incremented only after a successful POST, so the payload reports
+    the count as of the previous batch; the next batch/heartbeat refreshes it."""
     try:
         r = requests.post(
             f"{COLLECTOR_URL}/api/events",
-            json={"sensor_id": SENSOR_ID, "interface": INTERFACE, "events": batch},
+            json={"sensor_id": SENSOR_ID, "interface": INTERFACE, "events": batch,
+                  "stats": dict(_stats)},
             headers=_HEADERS,
             timeout=10,
         )
@@ -350,11 +356,14 @@ def _send(batch: list) -> str:
 
 
 def _send_heartbeat():
-    """Idle liveness ping so the collector can tell an idle sensor from a dead one."""
+    """Idle liveness ping so the collector can tell an idle sensor from a dead
+    one. Carries the capture counters too — an idle sensor only reports via
+    heartbeats, so without them its stats would go stale."""
     try:
         requests.post(
             f"{COLLECTOR_URL}/api/heartbeat",
-            json={"sensor_id": SENSOR_ID, "interface": INTERFACE},
+            json={"sensor_id": SENSOR_ID, "interface": INTERFACE,
+                  "stats": dict(_stats)},
             headers=_HEADERS,
             timeout=5,
         )

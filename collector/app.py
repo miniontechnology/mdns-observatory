@@ -13,6 +13,7 @@ import sqlite3
 import threading
 import time
 from contextlib import closing
+from typing import Optional
 
 import unifi
 from fastapi import FastAPI, Query, Request
@@ -49,6 +50,28 @@ def _secret_eq(a: str, b: str) -> bool:
     return hmac.compare_digest(
         a.encode("utf-8", "surrogatepass"), b.encode("utf-8", "surrogatepass")
     )
+
+
+def _sensor_stats(body: dict) -> Optional[dict]:
+    """Sensor-side capture counters (dropped / parse_errors / sent) carried on
+    an ingest or heartbeat body. Returns None when the sensor didn't report
+    stats (older sensor build) so the stored values are left untouched;
+    otherwise a dict with each key set to an int or None."""
+    stats = body.get("stats")
+    if not isinstance(stats, dict):
+        return None
+
+    def _int(key):
+        v = stats.get(key)
+        if v is None:
+            return None
+        try:
+            return int(v)
+        except (TypeError, ValueError):
+            return None
+
+    return {"dropped": _int("dropped"), "parse_errors": _int("parse_errors"),
+            "sent": _int("sent")}
 
 
 log = logging.getLogger("mdns.collector")
@@ -213,6 +236,18 @@ def init_db():
             c.execute("ALTER TABLE services ADD COLUMN gone INTEGER DEFAULT 0")
         except sqlite3.OperationalError:
             pass
+        # Sensor-side capture counters (O5): without them an operator can't tell
+        # "the device went quiet" from "the sensor stopped capturing / is
+        # dropping frames". stats_ts stays NULL until a sensor reports stats, so
+        # the UI can tell "no stats yet" apart from "reported zero drops".
+        for _col, _decl in (("dropped", "INTEGER DEFAULT 0"),
+                            ("parse_errors", "INTEGER DEFAULT 0"),
+                            ("sent", "INTEGER DEFAULT 0"),
+                            ("stats_ts", "REAL")):
+            try:
+                c.execute(f"ALTER TABLE sensors ADD COLUMN {_col} {_decl}")
+            except sqlite3.OperationalError:
+                pass
         c.commit()
 
 
@@ -418,6 +453,19 @@ async def ingest(request: Request):
                      interface=excluded.interface, last_seen=excluded.last_seen""",
                 (sensor_id, interface, now),
             )
+            # Capture counters the sensor reported with this batch (O5). Lets the
+            # dashboard tell "device went quiet" (sensor alive, sent climbing,
+            # ~0 drops) from "sensor is losing frames" (dropped/parse_errors
+            # climbing). Only written when the sensor actually sent stats, so an
+            # older sensor never clobbers stored values with NULLs.
+            stats = _sensor_stats(body)
+            if stats is not None:
+                c.execute(
+                    """UPDATE sensors SET dropped=?, parse_errors=?, sent=?, stats_ts=?
+                       WHERE sensor_id=?""",
+                    (stats["dropped"], stats["parse_errors"], stats["sent"], now,
+                     sensor_id),
+                )
             c.commit()
             # The housekeeping thread owns the periodic sweep; this inline
             # sweep only fires when the thread hasn't run for a full interval
@@ -445,13 +493,25 @@ async def heartbeat(request: Request):
     sensor_id = str(body.get("sensor_id", "unknown"))[:64]
     interface = str(body.get("interface", ""))[:64]
     c = db()
+    now = time.time()
     with _write_lock:
         c.execute(
             """INSERT INTO sensors (sensor_id, interface, last_seen) VALUES (?,?,?)
                ON CONFLICT(sensor_id) DO UPDATE SET
                  interface=excluded.interface, last_seen=excluded.last_seen""",
-            (sensor_id, interface, time.time()),
+            (sensor_id, interface, now),
         )
+        # Heartbeats are the only report an idle sensor sends, so they carry the
+        # capture counters too (O5) — otherwise a quiet sensor's stats would go
+        # stale while a busy sensor's (reported per batch) stay fresh.
+        stats = _sensor_stats(body)
+        if stats is not None:
+            c.execute(
+                """UPDATE sensors SET dropped=?, parse_errors=?, sent=?, stats_ts=?
+                   WHERE sensor_id=?""",
+                (stats["dropped"], stats["parse_errors"], stats["sent"], now,
+                 sensor_id),
+            )
         c.commit()
     return {"ok": True}
 
@@ -474,15 +534,18 @@ def status():
     except OSError:
         db_bytes = 0
     sensors = [dict(r) for r in c.execute(
-        "SELECT sensor_id, interface, last_seen FROM sensors ORDER BY sensor_id"
+        "SELECT sensor_id, interface, last_seen, dropped, parse_errors, sent, stats_ts "
+        "FROM sensors ORDER BY sensor_id"
     )]
+    # uptime_s is surfaced by the dashboard (storage pill tooltip). `unifi` is
+    # deliberately NOT included: the dashboard polls /api/unifi for the UniFi
+    # pill, so embedding unifi.status() here was a redundant poll every 5s.
     return {
         "uptime_s": round(time.time() - _START_TIME, 1),
         "retention_hours": RETENTION_HOURS,
         "housekeeping": dict(_last_housekeeping),
         "db_bytes": db_bytes,
         "sensors": sensors,
-        "unifi": unifi.status(),
     }
 
 
@@ -559,7 +622,6 @@ def summary():
     return {
         "pps_1m": round(p1m / 60, 2),
         "pps_5m": round(p5m / 300, 2),
-        "packets_1m": p1m,
         "talkers_5m": talkers,
         "services_24h": services,
     }
@@ -694,21 +756,21 @@ def memberships():
            GROUP BY src_ip, group_addr, vlan"""
     ).fetchall()
     groups = {}
-    left = []
     for r in rows:
         m = dict(r)
         if m["action"] == "query":
             continue  # queries come from routers, not listeners
         if m["action"] in ("join", "report"):
             groups.setdefault(m["group_addr"], []).append(m["src_ip"])
-        else:
-            left.append(m)
+        # leave/done records are intentionally not surfaced here: the IGMP
+        # events panel already shows raw leave activity, and a separate "left"
+        # list was dead payload nothing consumed.
     summary = [
         {"group": g, "members": len(set(v)), "member_ips": sorted(set(v)),
          "members_named": [unifi.lookup(ip=ip) or ip for ip in sorted(set(v))]}
         for g, v in sorted(groups.items())
     ]
-    return {"groups": summary, "left": sorted(left, key=lambda x: -x["last_event"])[:50]}
+    return {"groups": summary}
 
 
 @app.get("/api/alerts")
@@ -725,6 +787,7 @@ def alerts():
         out.append({
             "severity": "high",
             "kind": "chatty_device",
+            "hosts": [{"ip": r["src_ip"], "mac": r["src_mac"]}],
             "detail": f"{r['src_ip']} ({r['src_mac']}) sent {r['n']} mDNS packets in the last minute",
         })
     # proxy/reflector detection — three behavioral signals, no vendor claims:
@@ -746,6 +809,7 @@ def alerts():
     # never touch TTL, so either the stack is non-compliant or the packet was
     # re-originated by a router/proxy.
     proxied = []
+    proxied_hosts = []
     for r in c.execute(
         """SELECT src_ip, MAX(src_mac) src_mac, COUNT(*) n,
                   MIN(ip_ttl) lo, MAX(ip_ttl) hi FROM packets
@@ -758,6 +822,7 @@ def alerts():
         ).fetchone()
         if r["src_mac"] in reflectors:
             proxied.append(f"{r['src_ip']} ({r['src_mac']}, TTL {r['lo']}–{r['hi']}, {r['n']} pkts)")
+            proxied_hosts.append({"ip": r["src_ip"], "mac": r["src_mac"]})
             continue
         if native:
             why = ("it also sends TTL=255 packets natively → the device itself has a "
@@ -768,12 +833,14 @@ def alerts():
         out.append({
             "severity": "medium",
             "kind": "ttl_not_255",
+            "hosts": [{"ip": r["src_ip"], "mac": r["src_mac"]}],
             "detail": f"{r['src_ip']} ({r['src_mac']}) sent {r['n']} mDNS packets at IP TTL {r['lo']}–{r['hi']}; {why}",
         })
     if proxied:
         out.append({
             "severity": "info",
             "kind": "proxied_traffic",
+            "hosts": proxied_hosts,
             "detail": f"{len(proxied)} source(s) re-originate multicast announcements (mDNS reflector, hub, or relay — expected infrastructure traffic): " + "; ".join(proxied),
         })
     # unicast-destined mdns to port 5353 is fine; flag storms of queries with no answers
@@ -812,9 +879,13 @@ def alerts():
         real = [r for r in rs if r["src_mac"] not in reflectors]
         if len({r["src_mac"] for r in real}) > 1:
             pairs = ", ".join(f"{r['ips']}/{r['src_mac']} vlan{r['vlan']}" for r in real)
+            # link each conflicting device so the drill-down can jump between them
+            hosts = [{"ip": (r["ips"] or "").split(",")[0].strip() or None,
+                      "mac": r["src_mac"]} for r in real]
             out.append({
                 "severity": "high",
                 "kind": "name_conflict",
+                "hosts": hosts,
                 "detail": f"instance '{inst}' claimed by {len({r['src_mac'] for r in real})} different devices ({pairs}) — two devices share one friendly name; legitimate in stereo pairs/groups, otherwise a real conflict",
             })
             continue
@@ -823,10 +894,11 @@ def alerts():
                 out.append({
                     "severity": "medium",
                     "kind": "reflector_loop",
+                    "hosts": [{"mac": r["src_mac"]}],
                     "detail": f"'{inst}' echoed by the reflector (vlan {r['vlan']}, {r['src_mac']}) back onto the VLAN where a device announces it natively — doubles multicast on that segment; known UniFi reflector misbehavior",
                 })
                 break
-    return {"alerts": out, "generated_at": now}
+    return {"alerts": out}
 
 
 @app.get("/api/ssdp")

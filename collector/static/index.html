@@ -71,6 +71,10 @@
   .pill.stale-p { background: #f5b94226; color: var(--warn); }
   .pill.join { background: #3ecf8e26; color: var(--good); }
   .pill.leave { background: #f0525226; color: var(--bad); }
+  /* warn ring: overlays a severity pill when a sensor is actively losing frames */
+  .pill.warn { box-shadow: inset 0 0 0 1px var(--warn); }
+  /* clickable host chips under an alert's detail line */
+  .alert-hosts { margin-top: 5px; display: flex; gap: 8px; flex-wrap: wrap; font-size: 12px; }
   #activity td { font-size: 12px; }
   /* service-catalog filter controls (U4) */
   .svc-controls { display: flex; gap: 10px; align-items: center; margin-bottom: 10px; flex-wrap: wrap; }
@@ -279,6 +283,18 @@ const hostLink = (ip, inner) => ip
 const macLink = (mac, inner) => mac
   ? `<span class="hostlink" data-mac="${esc(mac)}" title="show everything about this host">${inner}</span>`
   : inner;
+// Alerts now carry a `hosts` array (O-review): render each as a clickable
+// drill-down chip so an alert jumps straight to the offending device. Falls back
+// to nothing when an alert has no hosts (e.g. unanswered_queries).
+function alertHostLinks(a) {
+  const hosts = (a && a.hosts) || [];
+  const links = hosts
+    .map(h => (h && h.ip) ? hostLink(h.ip, esc(h.ip))
+             : (h && h.mac) ? macLink(h.mac, esc(h.mac)) : '')
+    .filter(Boolean);
+  if (!links.length) return '';
+  return `<div class="alert-hosts">${links.join('')}</div>`;
+}
 let hostOpen = false;
 function hmNameTable(rows) {
   if (!rows || !rows.length) return '<div class="muted">none in window</div>';
@@ -326,7 +342,7 @@ function renderHost(d) {
   if (d.alerts && d.alerts.length) {
     h += '<div class="hm-sec"><h3>related alerts</h3>' + d.alerts.map(a => {
       const sev = ['high', 'medium', 'info'].includes(a.severity) ? a.severity : 'info';
-      return `<div class="alert"><span class="pill ${sev}">${esc(sev)}</span><div><b>${esc((a.kind || '').replaceAll('_', ' '))}</b><br><span class="muted">${esc(a.detail)}</span></div></div>`;
+      return `<div class="alert"><span class="pill ${sev}">${esc(sev)}</span><div><b>${esc((a.kind || '').replaceAll('_', ' '))}</b><br><span class="muted">${esc(a.detail)}</span>${alertHostLinks(a)}</div></div>`;
     }).join('') + '</div>';
   } else {
     h += '<div class="hm-sec"><h3>related alerts</h3><div class="muted">none</div></div>';
@@ -384,7 +400,20 @@ function renderSensors(st) {
     const age = s.last_seen ? Math.max(0, Date.now()/1000 - s.last_seen) : null;
     const cls = age === null ? 'high' : age < 90 ? 'ok' : age < 300 ? 'medium' : 'high';
     const label = age === null ? 'never' : age < 60 ? `${age|0}s` : age < 3600 ? `${(age/60)|0}m` : `${(age/3600)|0}h`;
-    return `<span class="pill ${cls}" title="${esc(s.sensor_id)} · ${esc(s.interface || '?')} · last heartbeat ${label} ago">● ${esc(s.sensor_id)}</span>`;
+    // Capture counters the sensor reports with each batch/heartbeat (O5). They
+    // tell "the device went quiet" (sensor alive, sent climbing, ~0 drops) apart
+    // from "the sensor is losing frames" (dropped / parse_errors). stats_ts is
+    // null until a sensor reports counters, so an older sensor just shows the
+    // heartbeat pill as before. A non-zero loss count rings the pill warn.
+    let statsTip = 'no capture stats reported by this sensor yet';
+    let warn = '';
+    if (s.stats_ts) {
+      const drop = s.dropped | 0, perr = s.parse_errors | 0, sent = s.sent | 0;
+      const losses = drop + perr;
+      statsTip = `sent ${sent} · dropped ${drop} · parse errors ${perr} · stats ${ago(s.stats_ts)} ago`;
+      if (losses > 0) warn = ' warn';
+    }
+    return `<span class="pill ${cls}${warn}" title="${esc(s.sensor_id)} · ${esc(s.interface || '?')} · last heartbeat ${label} ago · ${esc(statsTip)}">● ${esc(s.sensor_id)}${warn ? ' ⚠' : ''}</span>`;
   }).join(' ');
 }
 function renderAlerts(al) {
@@ -403,7 +432,7 @@ function renderAlerts(al) {
     const sev = ['high', 'medium', 'info'].includes(a.severity) ? a.severity : 'info';
     return `<div class="alert">
       <span class="pill ${sev}">${esc(sev)}</span>
-      <div><b>${esc((a.kind || '').replaceAll('_',' '))}</b><br><span class="muted">${esc(a.detail)}</span></div></div>`;
+      <div><b>${esc((a.kind || '').replaceAll('_',' '))}</b><br><span class="muted">${esc(a.detail)}</span>${alertHostLinks(a)}</div></div>`;
   }).join('');
 }
 function renderRate(sum) {
@@ -417,7 +446,12 @@ function renderStorage(st) {
   const size = mb >= 1024 ? (mb/1024).toFixed(1) + ' GB' : mb.toFixed(1) + ' MB';
   const hk = st.housekeeping || {};
   const last = hk.at ? ago(hk.at) : 'never';
-  const tip = `db ${size} · retention ${st.retention_hours}h · last sweep ${last}` +
+  // uptime_s is how long the collector process has been up — surfaces here so an
+  // operator can spot a recent restart without digging into /healthz.
+  const up = st.uptime_s || 0;
+  const upStr = up < 3600 ? `${Math.max(1, Math.round(up/60))}m`
+    : up < 86400 ? `${(up/3600).toFixed(1)}h` : `${(up/86400).toFixed(1)}d`;
+  const tip = `db ${size} · retention ${st.retention_hours}h · collector up ${upStr} · last sweep ${last}` +
     (hk.runs ? ` · ${hk.runs} run(s), ${hk.deleted} row(s) pruned` : '') + (hk.vacuumed ? ' · vacuumed' : '');
   if (hk.error) { setPill('hs-store', 'high', 'sweep error', tip); return; }
   setPill('hs-store', 'ok', `${size} · ${st.retention_hours}h`, tip);
@@ -556,7 +590,7 @@ function renderServices() {
   else if (hide && total > 0 && rows.length === 0) msg = `all ${total} service${total === 1 ? '' : 's'} stale or departed — uncheck “hide stale / departed” to show them`;
   else msg = 'no services seen yet';
   $('services').innerHTML = rows.map(s => `<tr class="${s.gone ? 'gone' : (s.stale ? 'stale' : '')}">
-      <td class="wrap">${esc(s.instance)} ${s.gone ? '<span class="pill gone">goodbye</span>' : (s.stale ? '<span class="pill stale-p">stale</span>' : '')}</td><td class="mono">${esc(s.type)}</td>
+      <td class="wrap"${s.txt ? ` title="TXT record: ${esc(s.txt)}"` : ''}>${esc(s.instance)} ${s.gone ? '<span class="pill gone">goodbye</span>' : (s.stale ? '<span class="pill stale-p">stale</span>' : '')}</td><td class="mono">${esc(s.type)}</td>
       <td class="wrap">${esc(s.host || '')}</td><td>${esc(s.port ?? '')}</td>
       <td class="wrap mono">${(s.addresses || []).map(a => hostLink(a, esc(a))).join('<br>')}</td>
       <td>${esc(s.vlan)}</td><td class="muted">${ago(s.last_seen)}</td></tr>`).join('')
