@@ -182,6 +182,32 @@ Verification: 31/31 unit tests pass; the drill-down was exercised end-to-end in 
 real browser (click IP → modal with profile + top names + recent packets + related
 alerts; click MAC → resolves; Escape/✕/backdrop close).
 
+### Auth-failure UX + UI truthfulness fixes (usability re-review)
+
+The usability re-review's one blocker, confirmed in source and fixed in
+`collector/static/index.html`:
+
+- **False "healthy" on auth failure (blocker).** `j()` returned `r.json()` without
+  checking `r.ok`, so a 401 from the dashboard-token middleware (`{ok:false}`)
+  parsed as data: the alerts panel showed its green "no alerts — network looks
+  healthy" state while storage/stats read `undefined` — a dashboard that silently
+  lied about an unauthorized collector. `j()` now throws on `!r.ok` (attaching
+  `err.status`); one `onFetchError()` handler catches 401s from the fast/slow
+  refreshes and the host modal, shows an in-page auth banner (token prompt →
+  `sessionStorage`), and sets the health pills to `● unauthorized` / `● no data`
+  instead of green. Verified end-to-end in a real browser: no token → banner +
+  "unauthorized", no false "healthy"; token entered → data loads, banner clears.
+- **Token no longer lingers in the URL.** The `?token=*** bootstrap now strips it
+  from the address bar (`history.replaceState`) right after capturing it into
+  `sessionStorage`, so it does not persist in browser history; the token travels
+  as the `X-Dashboard-Token` header, not a query param.
+- **Smaller truthfulness fixes:** IGMP `query` no longer renders as a green "join"
+  pill (it is an `info` pill — a query is not a membership action); the reflector
+  card is retitled "Chatty multicast sources" (its ≥3-names-in-10m net is broader
+  than the reflector *alert* heuristic, so the old heading overclaimed a diagnosis
+  the data doesn't support; a tooltip explains when chatty ≠ reflector); `ago()`
+  clamps clock-skewed future timestamps to "just now" instead of negative ages.
+
 ### Follow-ups (not blocking)
 
 - **O5** — ship the sensor's `queued` / `dropped` / `parse_errors` counters in the

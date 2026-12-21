@@ -102,6 +102,16 @@
   .hm-sec { margin-top: 14px; }
   .hm-sec h3 { margin: 0 0 6px; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--dim); }
   .hm-sec table { width: 100%; }
+  /* auth recovery banner — shown only when the collector rejects our dashboard token */
+  .auth-banner { display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    margin: 0 0 14px; padding: 10px 14px; border: 1px solid var(--bad); border-radius: 10px;
+    background: #f0525226; }
+  .auth-banner[hidden] { display: none; }
+  .auth-msg { color: var(--bad); font-size: 13px; }
+  .auth-banner input { background: var(--bg); border: 1px solid var(--border); color: var(--text);
+    border-radius: 6px; padding: 6px 10px; font-size: 13px; min-width: 220px; }
+  .auth-btn { background: var(--accent); border: none; color: #fff; border-radius: 6px;
+    padding: 6px 14px; font-size: 13px; cursor: pointer; }
 </style>
 </head>
 <body>
@@ -117,6 +127,12 @@
     <span class="sub" id="updated"></span>
   </div>
 </header>
+
+<div id="auth-banner" class="auth-banner" hidden>
+  <span class="auth-msg">⚠ collector requires a dashboard token — no data is loading.</span>
+  <input id="auth-token" type="password" placeholder="dashboard token" autocomplete="off" spellcheck="false" aria-label="dashboard token">
+  <button id="auth-connect" class="auth-btn">Connect</button>
+</div>
 
 <main>
   <div class="card">
@@ -185,7 +201,7 @@
         </table>
       </div>
       <div class="card">
-        <h2>Suspected reflectors / proxies (10m)</h2>
+        <h2 title="sources announcing many distinct names in 10m; a low Avg TTL or multiple VLANs suggests a reflector/proxy">Chatty multicast sources (10m)</h2>
         <table>
           <thead><tr><th class="wrap">Source</th><th>VLANs</th><th class="wrap">IPs</th><th>Pkts</th><th>Avg TTL</th><th>Names</th></tr></thead>
           <tbody id="reflectors"></tbody>
@@ -247,8 +263,8 @@
 const esc = s => (s ?? "").toString().replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const safeUrl = u => { const s = (u ?? "").toString().trim(); return /^https?:\/\//i.test(s) ? s : ""; };
 const nm = (c, fb) => c && c.name ? `${esc(c.name)} <span class="muted">${c.ap ? '@ '+esc(c.ap)+' ' : ''}(${esc(fb)})</span>` : esc(fb);
-const ago = t => { const s = Date.now()/1000 - t;
-  return s < 60 ? `${s|0}s ago` : s < 3600 ? `${s/60|0}m ago` : s < 86400 ? `${s/3600|0}h ago` : `${s/86400|0}d ago`; };
+const ago = t => { const s = Math.max(0, Date.now()/1000 - t);  // clamp future ts (sensor clock skew) to "just now"
+  return s < 1 ? 'just now' : s < 60 ? `${s|0}s ago` : s < 3600 ? `${s/60|0}m ago` : s < 86400 ? `${s/3600|0}h ago` : `${s/86400|0}d ago`; };
 const $ = id => document.getElementById(id);
 
 /* ---------- per-host drill-down (click any IP/MAC) ----------
@@ -328,7 +344,12 @@ async function openHost(ip, mac) {
     const q = ip ? 'ip=' + encodeURIComponent(ip) : 'mac=' + encodeURIComponent(mac);
     renderHost(await j('/api/host?' + q + '&minutes=1440'));
   } catch (e) {
-    $('hm-body').innerHTML = '<span class="pill high">failed to load: ' + esc(String(e)) + '</span>';
+    if (e && e.status === 401) {
+      onFetchError(e);  // surface the auth banner + unauthorized pills
+      $('hm-body').innerHTML = '<span class="pill high">unauthorized — enter the dashboard token</span>';
+    } else {
+      $('hm-body').innerHTML = '<span class="pill high">failed to load: ' + esc(String(e)) + '</span>';
+    }
   }
 }
 function closeHost() { hostOpen = false; $('host-modal').style.display = 'none'; }
@@ -420,7 +441,7 @@ function renderReflectors(rf) {
     <td>${s.pkts}</td>
     <td>${s.avg_ttl}</td>
     <td>${s.names}</td></tr>`).join('')
-    || '<tr><td colspan="6" class="muted">no suspected reflectors / proxies in the last 10 min</td></tr>';
+    || '<tr><td colspan="6" class="muted">no chatty multicast sources in the last 10 min</td></tr>';
 }
 
 /* ---------- traffic chart ---------- */
@@ -468,7 +489,14 @@ window.addEventListener('resize', () => draw(lastSeries));
 const DASH_TOKEN = (() => {
   const t = new URLSearchParams(location.search).get('token') || '';
   try {
-    if (t) { sessionStorage.setItem('mdns.dash-token', t); return t; }
+    if (t) {
+      sessionStorage.setItem('mdns.dash-token', t);
+      // drop ?token=*** from the address bar so it does not linger in browser
+      // history; sessionStorage carries it from here on (the one-time request
+      // still hits the server, but it is no longer persisted client-side)
+      history.replaceState(null, '', location.pathname);
+      return t;
+    }
     return sessionStorage.getItem('mdns.dash-token') || '';
   } catch (e) { return t; }
 })();
@@ -476,8 +504,37 @@ async function j(url) {
   const opts = typeof AbortSignal.timeout === 'function' ? { signal: AbortSignal.timeout(10000) } : {};
   if (DASH_TOKEN) opts.headers = { 'X-Dashboard-Token': DASH_TOKEN };
   const r = await fetch(url, opts);
+  // Never let an error body render as data: a 401 {ok:false} parsed as a payload
+  // would make every panel show empty/undefined and the alerts panel would claim
+  // "no alerts — network looks healthy" while the collector is unauthorized.
+  if (!r.ok) { const err = new Error('HTTP ' + r.status); err.status = r.status; throw err; }
   return r.json();
 }
+
+/* ---------- dashboard auth recovery ----------
+   A 401 means the collector wants a DASHBOARD_TOKEN we don't have (or have
+   wrong). Surface it with a login prompt instead of letting empty 401 bodies
+   render as data — an observability dashboard that says "network looks healthy"
+   while it is unauthorized and blind is worse than one that says "unauthorized". */
+function onFetchError(e) {
+  if (!e || e.status !== 401) return false;
+  const b = $('auth-banner');
+  if (b && b.hidden) { b.hidden = false; const t = $('auth-token'); if (t) t.focus(); }
+  setPill('hs-alerts', 'high', '● unauthorized', 'collector requires a dashboard token — enter it above');
+  setPill('hs-rate', 'high', '● no data', 'unauthorized — enter the dashboard token');
+  $('alerts').innerHTML = '<span class="muted">unauthorized — enter the dashboard token above to load data.</span>';
+  $('updated').textContent = 'unauthorized — enter dashboard token';
+  return true;
+}
+$('auth-connect').addEventListener('click', () => {
+  const t = $('auth-token').value.trim();
+  if (!t) return;
+  try { sessionStorage.setItem('mdns.dash-token', t); } catch (e) { /* storage unavailable */ }
+  // drop any stale ?token=*** so it cannot override the token just entered
+  if (location.search) history.replaceState(null, '', location.pathname);
+  location.reload();
+});
+$('auth-token').addEventListener('keydown', e => { if (e.key === 'Enter') $('auth-connect').click(); });
 
 /* ---------- service catalog: client-side filter + hide-stale toggle (U4) ---------- */
 let servicesCache = [];
@@ -518,6 +575,7 @@ async function refreshFast() {
       j('/api/summary'), j('/api/status'), j('/api/alerts'),
       j('/api/activity?limit=60'), j('/api/timeseries?minutes=60'),
     ]);
+    const banner = $('auth-banner'); if (banner) banner.hidden = true;  // fetch succeeded — token valid (or none required)
     $('pps1m').textContent = sum.pps_1m; $('pps5m').textContent = sum.pps_5m;
     $('talkers_count').textContent = sum.talkers_5m; $('nservices').textContent = sum.services_24h;
     renderSensors(st);
@@ -537,8 +595,10 @@ async function refreshFast() {
       || '<tr><td colspan="6" class="muted">waiting for packets…</td></tr>';
     setCount('cnt-activity', ac.activity.length);
   } catch (e) {
-    $('updated').textContent = 'collector unreachable';
-    setPill('hs-rate', 'high', '● offline', String(e));
+    if (!onFetchError(e)) {
+      $('updated').textContent = 'collector unreachable';
+      setPill('hs-rate', 'high', '● offline', String(e));
+    }
   } finally {
     fastBusy = false;
   }
@@ -576,7 +636,7 @@ async function refreshSlow() {
       <td class="muted">${new Date(e.ts*1000).toLocaleTimeString()}</td>
       <td class="mono">${hostLink(e.src_ip, esc(e.src_ip))}</td>
       <td class="mono wrap">${esc(e.group_addr)}</td>
-      <td><span class="pill ${e.action === 'leave' ? 'leave' : 'join'}">${esc(e.action)}</span></td>
+      <td><span class="pill ${e.action === 'leave' ? 'leave' : (e.action === 'query' ? 'info' : 'join')}">${esc(e.action)}</span></td>
       <td class="muted">${esc(e.record)}</td></tr>`).join('')
       || '<tr><td colspan="5" class="muted">no joins/leaves seen yet</td></tr>';
     servicesCache = sv.services || [];
@@ -604,10 +664,12 @@ async function refreshSlow() {
     renderReflectors(rf);
     $('hs-detail').style.display = 'none';   // slow panels refreshed — clear the stale indicator
   } catch (e) {
-    // the fast refresh owns the offline indicator; surface slow-panel failures
-    // here too so a stale detail panel is visible, not just in the console
-    setPill('hs-detail', 'medium', '⚠ details stale', String(e));
-    $('hs-detail').style.display = '';
+    // the fast refresh owns the offline/unauthorized indicator; surface slow-panel
+    // failures here too so a stale detail panel is visible, not just in the console
+    if (!onFetchError(e)) {
+      setPill('hs-detail', 'medium', '⚠ details stale', String(e));
+      $('hs-detail').style.display = '';
+    }
     console.warn('slow refresh failed:', e);
   } finally {
     slowBusy = false;
