@@ -36,6 +36,21 @@ SENSOR_TOKEN = os.environ.get("SENSOR_TOKEN", "")
 # ?token=); /healthz and the static dashboard stay open so the prompt can load.
 DASHBOARD_TOKEN = os.environ.get("DASHBOARD_TOKEN", "")
 
+
+def _secret_eq(a: str, b: str) -> bool:
+    """Constant-time secret compare that tolerates non-ASCII input.
+
+    hmac.compare_digest raises TypeError on non-ASCII str operands, so a
+    non-ASCII token (operator-set env var, or a client header/query value)
+    would 500 the request instead of returning a clean 401. Comparing UTF-8
+    bytes stays constant-time and fails closed on mismatch; surrogatepass
+    absorbs lone surrogates from odd encodings without raising.
+    """
+    return hmac.compare_digest(
+        a.encode("utf-8", "surrogatepass"), b.encode("utf-8", "surrogatepass")
+    )
+
+
 log = logging.getLogger("mdns.collector")
 app = FastAPI(title="mDNS Observatory")
 _local = threading.local()
@@ -47,22 +62,35 @@ _START_TIME = time.time()
 # events — without pruning they grow for as long as the process runs).
 EVENT_TABLES = ("packets", "questions", "answers", "igmp_events", "ssdp_events", "goodbyes")
 CATALOG_TABLES = ("services", "hosts", "upnp_devices")
-_last_housekeeping = {"at": 0.0, "deleted": 0, "vacuumed": False, "runs": 0}
+_last_housekeeping = {"at": 0.0, "deleted": 0, "vacuumed": False, "runs": 0, "error": False}
+
+# Sensor ingest authenticates with SENSOR_TOKEN (its own gate inside the
+# handler), NOT the dashboard token. Exempt these paths from the dashboard
+# gate so enabling DASHBOARD_TOKEN doesn't 401 every sensor — the sensor
+# treats a 4xx as "drop" and would silently lose all captured data.
+SENSOR_INGEST_PATHS = frozenset({"/api/events", "/api/heartbeat"})
 
 
 @app.middleware("http")
 async def dashboard_auth(request: Request, call_next):
     """Opt-in dashboard auth. When DASHBOARD_TOKEN is set, every /api/* call
-    needs X-Dashboard-Token (or ?token=); /healthz and static files stay open
-    so the dashboard's login prompt can load. Unset = open LAN dashboard."""
+    needs X-Dashboard-Token (or ?token=); /healthz, static files, and the
+    sensor-ingest endpoints stay open (ingest authenticates with SENSOR_TOKEN)
+    so the dashboard login prompt loads and sensors keep reporting.
+    Unset = open LAN dashboard."""
     path = request.url.path
-    if not DASHBOARD_TOKEN or path == "/healthz" or not path.startswith("/api/"):
+    if (
+        not DASHBOARD_TOKEN
+        or path == "/healthz"
+        or path in SENSOR_INGEST_PATHS
+        or not path.startswith("/api/")
+    ):
         return await call_next(request)
     supplied = request.headers.get("x-dashboard-token") or request.query_params.get("token") or ""
     auth = request.headers.get("authorization", "")
-    if auth.startswith("Bearer ") and hmac.compare_digest(auth[7:], DASHBOARD_TOKEN):
+    if auth.startswith("Bearer ") and _secret_eq(auth[7:], DASHBOARD_TOKEN):
         return await call_next(request)
-    if hmac.compare_digest(supplied, DASHBOARD_TOKEN):
+    if _secret_eq(supplied, DASHBOARD_TOKEN):
         return await call_next(request)
     return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
 
@@ -225,9 +253,14 @@ def housekeeping() -> dict:
             c.rollback()
         except sqlite3.Error:
             pass
-        return {"at": now, "deleted": 0, "vacuumed": False, "runs": _last_housekeeping["runs"], "error": True}
+        # Record the failure so /api/status surfaces it (the dashboard shows a
+        # "sweep error" pill) AND so the inline ingest sweep doesn't re-fire the
+        # failing sweep on every request — advancing `at` throttles the retry.
+        _last_housekeeping.update(at=now, error=True)
+        return dict(_last_housekeeping)
     _last_housekeeping.update(
-        at=now, deleted=deleted, vacuumed=vacuumed, runs=_last_housekeeping["runs"] + 1
+        at=now, deleted=deleted, vacuumed=vacuumed, error=False,
+        runs=_last_housekeeping["runs"] + 1,
     )
     log.info("housekeeping: pruned %d row(s), vacuum=%s", deleted, vacuumed)
     return dict(_last_housekeeping)
@@ -337,7 +370,7 @@ def _store_event(c, ev: dict, sensor_id: str, interface: str, now: float):
 
 @app.post("/api/events")
 async def ingest(request: Request):
-    if SENSOR_TOKEN and not hmac.compare_digest(
+    if SENSOR_TOKEN and not _secret_eq(
         request.headers.get("x-sensor-token", ""), SENSOR_TOKEN
     ):
         return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
@@ -376,6 +409,15 @@ async def ingest(request: Request):
                     # one malformed event must not roll back the whole batch
                     rejected += 1
                     log.warning("dropped malformed event from %s", sensor_id, exc_info=True)
+            # Liveness: any ingest marks the sensor alive. Heartbeats only fire
+            # when the sensor queue is idle, so a continuously busy sensor would
+            # otherwise look offline to the dashboard while actively reporting.
+            c.execute(
+                """INSERT INTO sensors (sensor_id, interface, last_seen) VALUES (?,?,?)
+                   ON CONFLICT(sensor_id) DO UPDATE SET
+                     interface=excluded.interface, last_seen=excluded.last_seen""",
+                (sensor_id, interface, now),
+            )
             c.commit()
             # The housekeeping thread owns the periodic sweep; this inline
             # sweep only fires when the thread hasn't run for a full interval
@@ -392,7 +434,7 @@ async def ingest(request: Request):
 @app.post("/api/heartbeat")
 async def heartbeat(request: Request):
     """Sensor liveness ping — recorded even when no events were captured."""
-    if SENSOR_TOKEN and not hmac.compare_digest(
+    if SENSOR_TOKEN and not _secret_eq(
         request.headers.get("x-sensor-token", ""), SENSOR_TOKEN
     ):
         return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
@@ -424,9 +466,9 @@ def healthz():
 def status():
     """Operational status for the dashboard health strip."""
     c = db()
-    tables = {}
-    for t in EVENT_TABLES + CATALOG_TABLES:
-        tables[t] = c.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+    # Per-table row counts used to run nine COUNT(*) full scans on every 5s
+    # dashboard poll and nothing consumed the result — dropped. Sensor liveness
+    # comes from the `sensors` registry below (upserted on ingest + heartbeat).
     try:
         db_bytes = os.path.getsize(DB_PATH)
     except OSError:
@@ -439,7 +481,6 @@ def status():
         "retention_hours": RETENTION_HOURS,
         "housekeeping": dict(_last_housekeeping),
         "db_bytes": db_bytes,
-        "tables": tables,
         "sensors": sensors,
         "unifi": unifi.status(),
     }
@@ -512,16 +553,15 @@ def summary():
     p5m = row("SELECT COUNT(*) n FROM packets WHERE ts > ?", now - 300)["n"]
     talkers = row("SELECT COUNT(DISTINCT src_ip) n FROM packets WHERE ts > ?", now - 300)["n"]
     services = row("SELECT COUNT(*) n FROM services WHERE last_seen > ?", now - 86400)["n"]
-    sensors = [dict(r) for r in c.execute(
-        "SELECT sensor_id, interface, COUNT(DISTINCT vlan) vlans, MAX(ts) last_seen FROM packets GROUP BY sensor_id"
-    )]
+    # Per-sensor liveness lives in the `sensors` registry (served by /api/status,
+    # upserted on every ingest + heartbeat). The old unbounded GROUP BY over
+    # `packets` here was a full scan on every 5s poll that nothing consumed.
     return {
         "pps_1m": round(p1m / 60, 2),
         "pps_5m": round(p5m / 300, 2),
         "packets_1m": p1m,
         "talkers_5m": talkers,
         "services_24h": services,
-        "sensors": sensors,
     }
 
 

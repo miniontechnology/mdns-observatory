@@ -22,7 +22,7 @@
   main { padding: 16px 20px; display: grid; gap: 16px;
          grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); }
   .card { background: var(--panel); border: 1px solid var(--border);
-          border-radius: 10px; padding: 14px 16px; overflow-y: auto;
+          border-radius: 10px; padding: 14px 16px; overflow-y: auto; overflow-x: auto;
           max-height: 460px; }
   .card h2 { margin: 0 0 10px; font-size: 13px; text-transform: uppercase;
              letter-spacing: .06em; color: var(--dim);
@@ -91,6 +91,7 @@
     <span class="pill dim" id="hs-rate" title="packets ingested per second, 1-minute average">● – pkt/s</span>
     <span class="pill dim" id="hs-store" title="database size · retention · last housekeeping sweep">storage –</span>
     <span class="pill dim" id="hs-unifi" title="UniFi controller enrichment">UniFi: –</span>
+    <span class="pill dim" id="hs-detail" style="display:none" title="a detail panel failed its last refresh — data shown may be stale">⚠ details stale</span>
     <span class="sub" id="updated"></span>
   </div>
 </header>
@@ -159,6 +160,13 @@
         <table>
           <thead><tr><th>Time</th><th>Device</th><th>Group</th><th>Event</th><th>Via</th></tr></thead>
           <tbody id="igmp"></tbody>
+        </table>
+      </div>
+      <div class="card">
+        <h2>Suspected reflectors / proxies (10m)</h2>
+        <table>
+          <thead><tr><th class="wrap">Source</th><th>VLANs</th><th class="wrap">IPs</th><th>Pkts</th><th>Avg TTL</th><th>Names</th></tr></thead>
+          <tbody id="reflectors"></tbody>
         </table>
       </div>
     </div>
@@ -278,6 +286,21 @@ function renderUnifi(uf) {
   if (uf.updated) { setPill('hs-unifi', 'ok', `UniFi: ${uf.clients} clients`, `last poll ${ago(uf.updated)}`); return; }
   setPill('hs-unifi', 'medium', 'UniFi: connecting…', 'waiting for first UniFi poll');
 }
+// Suspected multicast proxies/reflectors: sources announcing many service names
+// across many VLANs/IPs in the last 10 min (/api/reflectors, slow panel).
+// innerHTML is safe here: src_mac/ips go through esc()/nm() (both HTML-escape);
+// vlans/pkts/avg_ttl/names are SQL COUNT/AVG/ROUND aggregates (numeric).
+function renderReflectors(rf) {
+  const srcs = (rf && rf.sources) || [];
+  $('reflectors').innerHTML = srcs.map(s => `<tr>
+    <td class="wrap mono">${nm(s.client, s.src_mac)}</td>
+    <td>${s.vlans}</td>
+    <td class="wrap mono muted">${esc(s.ips)}</td>
+    <td>${s.pkts}</td>
+    <td>${s.avg_ttl}</td>
+    <td>${s.names}</td></tr>`).join('')
+    || '<tr><td colspan="6" class="muted">no suspected reflectors / proxies in the last 10 min</td></tr>';
+}
 
 /* ---------- traffic chart ---------- */
 let lastSeries = [];
@@ -315,9 +338,22 @@ function draw(series) {
 }
 window.addEventListener('resize', () => draw(lastSeries));
 
-/* ---------- data fetch ---------- */
+/* ---------- data fetching ---------- */
+/* When the collector runs with DASHBOARD_TOKEN, every /api/* call must present it
+   (X-Dashboard-Token header). The dashboard picks the token up once from its own
+   URL's query string and remembers it for the session so reloads keep working;
+   sending it as a header rather than a query param keeps it out of access logs.
+   Unset token = open LAN dashboard, requests go out unauthenticated as before. */
+const DASH_TOKEN = (() => {
+  const t = new URLSearchParams(location.search).get('token') || '';
+  try {
+    if (t) { sessionStorage.setItem('mdns.dash-token', t); return t; }
+    return sessionStorage.getItem('mdns.dash-token') || '';
+  } catch (e) { return t; }
+})();
 async function j(url) {
   const opts = typeof AbortSignal.timeout === 'function' ? { signal: AbortSignal.timeout(10000) } : {};
+  if (DASH_TOKEN) opts.headers = { 'X-Dashboard-Token': DASH_TOKEN };
   const r = await fetch(url, opts);
   return r.json();
 }
@@ -367,7 +403,8 @@ async function refreshFast() {
     renderStorage(st);
     renderAlerts(al);
     renderRate(sum);
-    $('updated').textContent = 'updated ' + new Date().toLocaleTimeString();
+    $('updated').textContent = 'updated ' + new Date().toLocaleString(undefined,
+      { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' });
     draw(ts.series);
     $('activitybody').innerHTML = ac.activity.map(p => `<tr>
       <td class="muted">${new Date(p.ts*1000).toLocaleTimeString()}</td>
@@ -392,10 +429,10 @@ async function refreshSlow() {
   if (slowBusy) return;
   slowBusy = true;
   try {
-    const [tk, qu, mb, ig, sd, up, gb, sv, uf] = await Promise.all([
+    const [tk, qu, mb, ig, sd, up, gb, sv, uf, rf] = await Promise.all([
       j('/api/talkers?minutes=60'), j('/api/questions?minutes=30'), j('/api/memberships'),
       j('/api/igmp?minutes=60'), j('/api/ssdp?minutes=60'), j('/api/upnp'),
-      j('/api/goodbyes?minutes=120'), j('/api/services'), j('/api/unifi'),
+      j('/api/goodbyes?minutes=120'), j('/api/services'), j('/api/unifi'), j('/api/reflectors'),
     ]);
     renderUnifi(uf);
     setCount('cnt-talkers', tk.talkers.length);
@@ -443,8 +480,13 @@ async function refreshSlow() {
       <td><span class="pill leave">${esc(g.proto)}</span></td>
       <td class="wrap mono">${esc(g.what)}</td></tr>`).join('')
       || '<tr><td colspan="4" class="muted">no graceful departures seen — devices that vanish without one show as stale</td></tr>';
+    renderReflectors(rf);
+    $('hs-detail').style.display = 'none';   // slow panels refreshed — clear the stale indicator
   } catch (e) {
-    // the fast refresh owns the offline indicator; a slow-endpoint blip shouldn't blank the page
+    // the fast refresh owns the offline indicator; surface slow-panel failures
+    // here too so a stale detail panel is visible, not just in the console
+    setPill('hs-detail', 'medium', '⚠ details stale', String(e));
+    $('hs-detail').style.display = '';
     console.warn('slow refresh failed:', e);
   } finally {
     slowBusy = false;
