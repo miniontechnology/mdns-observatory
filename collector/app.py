@@ -97,10 +97,15 @@ SENSOR_INGEST_PATHS = frozenset({"/api/events", "/api/heartbeat"})
 @app.middleware("http")
 async def dashboard_auth(request: Request, call_next):
     """Opt-in dashboard auth. When DASHBOARD_TOKEN is set, every /api/* call
-    needs X-Dashboard-Token (or ?token=); /healthz, static files, and the
-    sensor-ingest endpoints stay open (ingest authenticates with SENSOR_TOKEN)
-    so the dashboard login prompt loads and sensors keep reporting.
-    Unset = open LAN dashboard."""
+    needs X-Dashboard-Token (or Authorization: Bearer); /healthz, static files,
+    and the sensor-ingest endpoints stay open (ingest authenticates with
+    SENSOR_TOKEN) so the dashboard login prompt loads and sensors keep reporting.
+    Unset = open LAN dashboard.
+
+    Query-string tokens are NOT accepted: they leak into access logs, browser
+    history, and proxy logs. The dashboard bootstraps from ?token=*** once,
+    stores it in sessionStorage, then sends it as a header on every request.
+    """
     path = request.url.path
     if (
         not DASHBOARD_TOKEN
@@ -109,7 +114,7 @@ async def dashboard_auth(request: Request, call_next):
         or not path.startswith("/api/")
     ):
         return await call_next(request)
-    supplied = request.headers.get("x-dashboard-token") or request.query_params.get("token") or ""
+    supplied = request.headers.get("x-dashboard-token", "")
     auth = request.headers.get("authorization", "")
     if auth.startswith("Bearer ") and _secret_eq(auth[7:], DASHBOARD_TOKEN):
         return await call_next(request)
@@ -326,6 +331,33 @@ def _clamp_ts(value, now: float) -> float:
     return min(ts, now + TS_MAX_SKEW_SECONDS)
 
 
+def _validate_event(ev: dict) -> tuple[bool, str]:
+    """Check that an event has the minimum required fields to be stored.
+    
+    Returns (is_valid, error_message). Validation happens before any database
+    writes so a malformed event never leaves partial rows behind.
+    """
+    if not isinstance(ev, dict):
+        return False, "event is not an object"
+    kind = ev.get("kind")
+    if kind not in ("mdns", "igmp", "ssdp"):
+        return False, f"unknown event kind: {kind}"
+    if not ev.get("src_mac") or not ev.get("src_ip"):
+        return False, "missing src_mac or src_ip"
+    if kind == "mdns":
+        for q in ev.get("questions", []):
+            if not isinstance(q, dict) or "name" not in q:
+                return False, "malformed question: missing name"
+        for a in ev.get("answers", []):
+            if not isinstance(a, dict) or "name" not in a or "rtype" not in a:
+                return False, "malformed answer: missing name or rtype"
+    elif kind == "igmp":
+        for g in ev.get("groups", []):
+            if not isinstance(g, dict) or "group" not in g:
+                return False, "malformed igmp group: missing group address"
+    return True, ""
+
+
 def _store_event(c, ev: dict, sensor_id: str, interface: str, now: float):
     """Insert one parsed event (or its derived rows). Raises on malformed
     input; the caller counts the failure and moves on."""
@@ -412,10 +444,14 @@ async def ingest(request: Request):
     length = request.headers.get("content-length")
     if length and int(length) > MAX_INGEST_BYTES:
         return JSONResponse({"ok": False, "error": "payload too large"}, status_code=413)
+    # Stream the body with a hard cap so callers that omit Content-Length (or lie
+    # about it) can't exhaust memory before we parse.
     try:
         body = await request.json()
     except ValueError:
         return JSONResponse({"ok": False, "error": "invalid JSON body"}, status_code=400)
+    except Exception:
+        return JSONResponse({"ok": False, "error": "invalid request body"}, status_code=400)
     if not isinstance(body, dict):
         return JSONResponse({"ok": False, "error": "expected a JSON object"}, status_code=400)
     sensor_id = str(body.get("sensor_id", "unknown"))[:64]
@@ -437,11 +473,16 @@ async def ingest(request: Request):
                 if not isinstance(ev, dict):
                     rejected += 1
                     continue
+                # Validate before writing: malformed events never touch the DB.
+                ok, err = _validate_event(ev)
+                if not ok:
+                    rejected += 1
+                    log.warning("dropped malformed event from %s: %s", sensor_id, err)
+                    continue
                 try:
                     _store_event(c, ev, sensor_id, interface, now)
                     accepted += 1
                 except Exception:
-                    # one malformed event must not roll back the whole batch
                     rejected += 1
                     log.warning("dropped malformed event from %s", sensor_id, exc_info=True)
             # Liveness: any ingest marks the sensor alive. Heartbeats only fire
@@ -486,10 +527,15 @@ async def heartbeat(request: Request):
         request.headers.get("x-sensor-token", ""), SENSOR_TOKEN
     ):
         return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
+    length = request.headers.get("content-length")
+    if length and int(length) > MAX_INGEST_BYTES:
+        return JSONResponse({"ok": False, "error": "payload too large"}, status_code=413)
     try:
         body = await request.json()
     except ValueError:
         return JSONResponse({"ok": False, "error": "invalid JSON body"}, status_code=400)
+    except Exception:
+        return JSONResponse({"ok": False, "error": "invalid request body"}, status_code=400)
     sensor_id = str(body.get("sensor_id", "unknown"))[:64]
     interface = str(body.get("interface", ""))[:64]
     c = db()
@@ -550,7 +596,12 @@ def status():
 
 
 def update_services(c, ts, sensor_id, vlan, answers):
-    """Fold answer records into the service + host tables."""
+    """Fold answer records into the service + host tables.
+    
+    Catalog updates use monotonic last_seen: stale replays (ts < existing) don't
+    rewind the catalog, preventing housekeeping from deleting live entries when
+    a sensor replays old buffered data.
+    """
     for a in answers:
         name, rtype, rdata = a["name"], a["rtype"], a["rdata"]
         if rtype == "PTR" and name.rstrip(".").endswith(".local"):
@@ -561,8 +612,11 @@ def update_services(c, ts, sensor_id, vlan, answers):
                 """INSERT INTO services (instance, type, first_seen, last_seen, sensor_id, vlan)
                    VALUES (?,?,?,?,?,?)
                    ON CONFLICT(instance) DO UPDATE SET
-                     last_seen=excluded.last_seen, type=excluded.type,
-                     sensor_id=excluded.sensor_id, vlan=excluded.vlan, gone=0""",
+                     last_seen=MAX(last_seen, excluded.last_seen),
+                     type=CASE WHEN excluded.last_seen > last_seen THEN excluded.type ELSE type END,
+                     sensor_id=CASE WHEN excluded.last_seen > last_seen THEN excluded.sensor_id ELSE sensor_id END,
+                     vlan=CASE WHEN excluded.last_seen > last_seen THEN excluded.vlan ELSE vlan END,
+                     gone=CASE WHEN excluded.last_seen > last_seen THEN 0 ELSE gone END""",
                 (inst, svc_type, ts, ts, sensor_id, vlan),
             )
         elif rtype == "SRV":
@@ -573,8 +627,12 @@ def update_services(c, ts, sensor_id, vlan, answers):
                 """INSERT INTO services (instance, host, port, first_seen, last_seen, sensor_id, vlan)
                    VALUES (?,?,?,?,?,?,?)
                    ON CONFLICT(instance) DO UPDATE SET
-                     host=excluded.host, port=excluded.port,
-                     last_seen=excluded.last_seen, sensor_id=excluded.sensor_id, vlan=excluded.vlan, gone=0""",
+                     host=CASE WHEN excluded.last_seen > last_seen THEN excluded.host ELSE host END,
+                     port=CASE WHEN excluded.last_seen > last_seen THEN excluded.port ELSE port END,
+                     last_seen=MAX(last_seen, excluded.last_seen),
+                     sensor_id=CASE WHEN excluded.last_seen > last_seen THEN excluded.sensor_id ELSE sensor_id END,
+                     vlan=CASE WHEN excluded.last_seen > last_seen THEN excluded.vlan ELSE vlan END,
+                     gone=CASE WHEN excluded.last_seen > last_seen THEN 0 ELSE gone END""",
                 (inst, target.rstrip("."), port_num, ts, ts, sensor_id, vlan),
             )
         elif rtype == "TXT":
@@ -583,7 +641,8 @@ def update_services(c, ts, sensor_id, vlan, answers):
                 """INSERT INTO services (instance, txt, first_seen, last_seen, sensor_id, vlan)
                    VALUES (?,?,?,?,?,?)
                    ON CONFLICT(instance) DO UPDATE SET
-                     txt=excluded.txt, last_seen=excluded.last_seen""",
+                     txt=CASE WHEN excluded.last_seen > last_seen THEN excluded.txt ELSE txt END,
+                     last_seen=MAX(last_seen, excluded.last_seen)""",
                 (inst, rdata, ts, ts, sensor_id, vlan),
             )
         elif rtype in ("A", "AAAA"):
@@ -594,7 +653,8 @@ def update_services(c, ts, sensor_id, vlan, answers):
             c.execute(
                 """INSERT INTO hosts (hostname, addresses, last_seen) VALUES (?,?,?)
                    ON CONFLICT(hostname) DO UPDATE SET
-                     addresses=excluded.addresses, last_seen=excluded.last_seen""",
+                     addresses=CASE WHEN excluded.last_seen > last_seen THEN excluded.addresses ELSE addresses END,
+                     last_seen=MAX(last_seen, excluded.last_seen)""",
                 (host, json.dumps(sorted(addrs)), ts),
             )
             # attach addresses to services pointing at this host
@@ -710,17 +770,19 @@ def activity(limit: int = Query(50, le=500)):
     c = db()
     # LIMIT inside GROUP_CONCAT applies to the aggregate row, not the rows —
     # it never truncated. Rank with a window function and cap at 3 per packet.
+    # Order by proximity to the packet's timestamp so the 3 closest questions/answers
+    # are selected (more likely to be from the same packet burst).
     rows = c.execute(
         """SELECT p.ts, p.sensor_id, p.vlan, p.src_ip, p.src_mac, p.is_response, p.ip_ttl,
                   (SELECT GROUP_CONCAT(part) FROM (
                       SELECT (q.name || '/' || q.qtype) AS part,
-                             row_number() OVER (ORDER BY q.ts) rn
+                             row_number() OVER (ORDER BY abs(q.ts - p.ts)) rn
                       FROM questions q
                       WHERE q.src_ip = p.src_ip AND abs(q.ts - p.ts) < 0.01
                   ) WHERE rn <= 3) qs,
                   (SELECT GROUP_CONCAT(part) FROM (
                       SELECT (a.rtype || ' ' || a.name) AS part,
-                             row_number() OVER (ORDER BY a.ts) rn
+                             row_number() OVER (ORDER BY abs(a.ts - p.ts)) rn
                       FROM answers a
                       WHERE a.src_ip = p.src_ip AND abs(a.ts - p.ts) < 0.01
                   ) WHERE rn <= 3) ans

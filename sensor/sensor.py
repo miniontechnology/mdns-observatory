@@ -331,7 +331,11 @@ def _send(batch: list) -> str:
     The batch carries the sensor's capture counters (``stats``) so the collector
     can tell "the device went quiet" from "this sensor is dropping frames".
     ``sent`` is incremented only after a successful POST, so the payload reports
-    the count as of the previous batch; the next batch/heartbeat refreshes it."""
+    the count as of the previous batch; the next batch/heartbeat refreshes it.
+    
+    On 413 (payload too large), the batch is split in half and retried recursively
+    to salvage events that would otherwise be dropped wholesale.
+    """
     try:
         r = requests.post(
             f"{COLLECTOR_URL}/api/events",
@@ -343,6 +347,18 @@ def _send(batch: list) -> str:
     except requests.RequestException as e:
         log.warning("flush failed (%d events buffered for retry): %s", len(batch), e)
         return "retry"
+    if r.status_code == 413 and len(batch) > 1:
+        # Payload too large: split in half and retry each half.
+        mid = len(batch) // 2
+        log.warning("batch too large (%d events), splitting into %d + %d", len(batch), mid, len(batch) - mid)
+        r1 = _send(batch[:mid])
+        r2 = _send(batch[mid:])
+        # If both halves succeeded, the whole batch succeeded.
+        # If either failed, return the failure so the caller can requeue.
+        if r1 == "ok" and r2 == "ok":
+            _stats["sent"] += len(batch)
+            return "ok"
+        return r1 if r1 != "ok" else r2
     if 400 <= r.status_code < 500:
         log.warning("collector rejected batch (%d), dropping %d events: %s",
                     r.status_code, len(batch), r.text[:200])
@@ -469,11 +485,13 @@ def main():
             log.info("captured %d mDNS packets (%d queued, %d dropped, %d parse errors)",
                      seen, len(_queue), _stats["dropped"], _stats["parse_errors"])
 
-    # Shutdown: let the flush thread finish, then drain what's left
-    # synchronously so a clean stop doesn't lose the last batch.
+    # Shutdown: let the flush thread finish, then drain what's left.
+    # The flush thread may be mid-POST when SIGTERM arrives; give it up to 5s
+    # to finish the current batch, then drain the queue synchronously with a
+    # hard deadline so a clean stop doesn't lose the last batch.
     _running = False
     flusher.join(timeout=5)
-    drain_final()
+    drain_final(timeout_s=10)
     log.info("sensor stopped: %d packets captured, %d sent, %d dropped, %d parse errors",
              seen, _stats["sent"], _stats["dropped"], _stats["parse_errors"])
 

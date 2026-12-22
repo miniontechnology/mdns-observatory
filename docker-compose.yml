@@ -53,6 +53,9 @@ services:
       - NET_RAW
     security_opt:
       - no-new-privileges:true
+    read_only: true           # sensor writes no files; rootfs stays immutable
+    tmpfs:
+      - /tmp                  # Python may need /tmp for temp files
     environment:
       COLLECTOR_URL: "http://127.0.0.1:8053"   # set to http://<synology-ip>:8053 if collector runs elsewhere
       INTERFACE: "eth0"        # Synology primary LAN interface (ovs_eth0 on bond setups)

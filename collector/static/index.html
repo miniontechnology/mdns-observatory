@@ -336,8 +336,8 @@ function renderHost(d) {
       '</tbody></table></div>';
   }
   h += `<div class="hm-sec"><h3>recent packets</h3><table><thead><tr><th>Time</th><th>VLAN</th><th>Dir</th><th>TTL</th></tr></thead><tbody>` +
-    ((d.recent || []).map(r => `<tr><td class="muted">${new Date(r.ts * 1000).toLocaleTimeString()}</td><td>${esc(r.vlan)}</td><td>${r.is_response ? '↩ resp' : '→ query'}</td><td>${r.ip_ttl ?? '–'}${(r.ip_ttl != null && r.ip_ttl !== 255) ? ' ⚠' : ''}</td></tr>`).join('')
-      || '<tr><td colspan="4" class="muted">no packets in this window</td></tr>') +
+  ((d.recent || []).map(r => `<tr><td class="muted">${new Date(r.ts * 1000).toLocaleTimeString()}</td><td>${esc(r.vlan)}</td><td>${r.is_response ? '↩ resp' : '→ query'}</td><td>${esc(String(r.ip_ttl ?? '–'))}${(r.ip_ttl != null && r.ip_ttl !== 255) ? ' ⚠' : ''}</td></tr>`).join('')
+    || '<tr><td colspan="4" class="muted">no packets in this window</td></tr>') +
     '</tbody></table></div>';
   if (d.alerts && d.alerts.length) {
     h += '<div class="hm-sec"><h3>related alerts</h3>' + d.alerts.map(a => {
@@ -623,7 +623,7 @@ async function refreshFast() {
       <td class="muted">${new Date(p.ts*1000).toLocaleTimeString()}</td>
       <td class="mono">${hostLink(p.src_ip, esc(p.src_ip))}</td>
       <td>${p.is_response ? '↩ resp' : '→ query'}</td>
-      <td>${p.ip_ttl}${p.ip_ttl !== 255 ? ' ⚠' : ''}</td>
+      <td>${esc(String(p.ip_ttl))}${p.ip_ttl !== 255 ? ' ⚠' : ''}</td>
       <td class="wrap mono muted">${esc(p.qs || '')}</td>
       <td class="wrap mono muted">${esc(p.ans || '')}</td></tr>`).join('')
       || '<tr><td colspan="6" class="muted">waiting for packets…</td></tr>';
