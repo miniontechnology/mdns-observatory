@@ -99,5 +99,17 @@ def test_igmp_v3_single_record():
     assert sensor.parse_packet(frame_v4(2, header + record[:-1])) is None
 
 
+def test_igmp_v3_include_and_exclude_actions():
+    header = struct.pack("!BBHHH", 0x22, 0, 0, 0, 1)
+    for rtype, sources, action in (
+        (1, b"", "leave"), (2, b"", "join"),
+        (3, b"", "leave"), (4, b"", "join"),
+        (1, b"\xc0\x00\x02\x01", "join"), (3, b"\xc0\x00\x02\x01", "join"),
+    ):
+        record = struct.pack("!BBH4s", rtype, 0, len(sources) // 4, b"\xe0\x00\x00\xfb")
+        event = sensor.parse_packet(frame_v4(2, header + record + sources))
+        assert event["groups"][0]["action"] == action
+
+
 def test_non_matching_port_ignored():
     assert sensor.parse_packet(frame_v4(17, b"garbage", sport=53, dport=53)) is None

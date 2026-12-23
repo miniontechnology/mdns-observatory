@@ -63,7 +63,7 @@ RECORD_ACTION = {
     1: ("MODE_IS_INCLUDE", "join"),
     2: ("MODE_IS_EXCLUDE", "join"),
     3: ("CHANGE_TO_INCLUDE_MODE", "join"),
-    4: ("CHANGE_TO_EXCLUDE_MODE", "leave"),
+    4: ("CHANGE_TO_EXCLUDE_MODE", "join"),
     5: ("ALLOW_NEW_SOURCES", "join"),
     6: ("BLOCK_OLD_SOURCES", "leave"),
 }
@@ -130,6 +130,8 @@ def parse_igmp(data: bytes, l4: int, is_v6: bool):
                 break
             grp = inet(*inet_args, data[pos + 4 : pos + 4 + addr_len])
             rname, action = RECORD_ACTION.get(rtype, (f"type_{rtype}", "report"))
+            if rtype in (1, 3) and nsrc == 0:
+                action = "leave"
             groups.append({"group": grp, "action": action, "record": rname})
             pos = end
     else:
