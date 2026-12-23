@@ -51,6 +51,29 @@ def test_default_verifies_tls():
     assert ctx.check_hostname is True
 
 
+def test_integration_network_inventory_paginates_and_keeps_vlan_ids(monkeypatch):
+    u = _load_unifi()
+    urls = []
+
+    def get(url, opener=None):
+        urls.append(url)
+        if "offset=0" in url:
+            return {"data": [{"vlanId": 10, "name": "Main"}], "totalCount": 3}
+        return {"data": [
+            {"vlanId": 20, "name": "IoT"},
+            {"vlanId": 30, "name": "Disabled", "enabled": False},
+        ], "totalCount": 3}
+
+    monkeypatch.setattr(u, "_get", get)
+    assert u._fetch_networks("https://unifi.invalid/networks", "vlanId", paginated=True) == [
+        {"vlan": 10, "name": "Main"}, {"vlan": 20, "name": "IoT"},
+    ]
+    assert urls == [
+        "https://unifi.invalid/networks?offset=0&limit=100",
+        "https://unifi.invalid/networks?offset=1&limit=100",
+    ]
+
+
 def test_explicit_false_disables_verification():
     u = _load_unifi({"UNIFI_TLS_VERIFY": "false"})
     assert u.UNIFI_TLS_VERIFY is False

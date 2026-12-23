@@ -15,6 +15,7 @@ import time
 from contextlib import closing
 from typing import Optional
 
+import sonos
 import unifi
 from fastapi import FastAPI, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
@@ -30,6 +31,7 @@ HOUSEKEEPING_SECONDS = float(os.environ.get("HOUSEKEEPING_SECONDS", "3600"))
 MAX_INGEST_BYTES = int(os.environ.get("MAX_INGEST_BYTES", str(8 * 1024 * 1024)))
 MAX_INGEST_EVENTS = int(os.environ.get("MAX_INGEST_EVENTS", "5000"))
 TS_MAX_SKEW_SECONDS = float(os.environ.get("TS_MAX_SKEW_SECONDS", "300"))
+DEFAULT_RECORD_TTL = 4500
 # Optional shared secret: when set, sensors must send it as X-Sensor-Token.
 # Leave unset on a trusted LAN to skip auth entirely.
 SENSOR_TOKEN = os.environ.get("SENSOR_TOKEN", "")
@@ -84,7 +86,6 @@ _START_TIME = time.time()
 # Tables pruned by ts (event streams) vs last_seen (catalog rows folded from
 # events — without pruning they grow for as long as the process runs).
 EVENT_TABLES = ("packets", "questions", "answers", "igmp_events", "ssdp_events", "goodbyes")
-CATALOG_TABLES = ("services", "hosts", "upnp_devices")
 _last_housekeeping = {"at": 0.0, "deleted": 0, "vacuumed": False, "runs": 0, "error": False}
 
 # Sensor ingest authenticates with SENSOR_TOKEN (its own gate inside the
@@ -174,16 +175,20 @@ def init_db():
             CREATE INDEX IF NOT EXISTS idx_igmp_ts ON igmp_events(ts);
             CREATE INDEX IF NOT EXISTS idx_igmp_group ON igmp_events(group_addr);
 
-            CREATE TABLE IF NOT EXISTS services (
-                instance TEXT PRIMARY KEY,
-                type TEXT, host TEXT, port INTEGER,
-                addresses TEXT, txt TEXT,
-                first_seen REAL, last_seen REAL,
-                sensor_id TEXT, vlan INTEGER
+            CREATE TABLE IF NOT EXISTS service_sightings (
+                instance TEXT NOT NULL, sensor_id TEXT NOT NULL, vlan INTEGER NOT NULL,
+                type TEXT, host TEXT, port INTEGER, txt TEXT,
+                first_seen REAL NOT NULL, last_seen REAL NOT NULL,
+                ptr_seen REAL, ptr_ttl INTEGER,
+                srv_seen REAL, srv_ttl INTEGER,
+                txt_seen REAL, txt_ttl INTEGER,
+                goodbye_at REAL,
+                PRIMARY KEY (instance, sensor_id, vlan)
             );
-            CREATE TABLE IF NOT EXISTS hosts (
-                hostname TEXT PRIMARY KEY,
-                addresses TEXT, last_seen REAL
+            CREATE TABLE IF NOT EXISTS host_sightings (
+                hostname TEXT NOT NULL, sensor_id TEXT NOT NULL, vlan INTEGER NOT NULL,
+                address TEXT NOT NULL, last_seen REAL NOT NULL, ttl INTEGER,
+                PRIMARY KEY (hostname, sensor_id, vlan, address)
             );
 
             CREATE TABLE IF NOT EXISTS ssdp_events (
@@ -232,15 +237,23 @@ def init_db():
             -- catalog tables are upserted by PK so they don't grow unbounded on
             -- their own, but stale devices linger; these indexes keep the
             -- housekeeping last_seen sweeps off full scans.
-            CREATE INDEX IF NOT EXISTS idx_services_last_seen ON services(last_seen);
-            CREATE INDEX IF NOT EXISTS idx_hosts_last_seen ON hosts(last_seen);
+            CREATE INDEX IF NOT EXISTS idx_service_sightings_last_seen ON service_sightings(last_seen);
+            CREATE INDEX IF NOT EXISTS idx_host_sightings_last_seen ON host_sightings(last_seen);
             CREATE INDEX IF NOT EXISTS idx_upnp_last_seen ON upnp_devices(last_seen);
             """
         )
-        try:
-            c.execute("ALTER TABLE services ADD COLUMN gone INTEGER DEFAULT 0")
-        except sqlite3.OperationalError:
-            pass
+        _migrate_catalog(c)
+        for table, additions in (
+            ("ssdp_events", (("household_id", "TEXT"), ("sport", "INTEGER"),
+                             ("discovery_port", "INTEGER"))),
+            ("upnp_devices", (("household_id", "TEXT"),
+                              ("discovery_mask", "INTEGER NOT NULL DEFAULT 0"))),
+            ("service_sightings", (("txt_entries", "TEXT"), ("src_ip", "TEXT"), ("src_mac", "TEXT"))),
+        ):
+            columns = {r[1] for r in c.execute(f"PRAGMA table_info({table})")}
+            for column, declaration in additions:
+                if column not in columns:
+                    c.execute(f"ALTER TABLE {table} ADD COLUMN {column} {declaration}")
         # Sensor-side capture counters (O5): without them an operator can't tell
         # "the device went quiet" from "the sensor stopped capturing / is
         # dropping frames". stats_ts stays NULL until a sensor reports stats, so
@@ -256,10 +269,32 @@ def init_db():
         c.commit()
 
 
+def _migrate_catalog(c):
+    columns = {r[1] for r in c.execute("PRAGMA table_info(services)")}
+    if not columns:
+        return
+    goodbye = "CASE WHEN gone THEN last_seen END" if "gone" in columns else "NULL"
+    with c:
+        c.execute(f"""
+            INSERT OR IGNORE INTO service_sightings
+                (instance, sensor_id, vlan, type, host, port, txt, first_seen, last_seen,
+                 ptr_seen, srv_seen, txt_seen, goodbye_at)
+            SELECT instance, COALESCE(sensor_id, 'unknown'), COALESCE(vlan, 0),
+                   type, host, port, txt, COALESCE(first_seen, last_seen), last_seen,
+                   CASE WHEN type IS NOT NULL THEN last_seen END,
+                   CASE WHEN host IS NOT NULL THEN last_seen END,
+                   CASE WHEN txt IS NOT NULL THEN last_seen END, {goodbye}
+              FROM services WHERE instance IS NOT NULL AND last_seen IS NOT NULL
+        """)
+        c.execute("DROP TABLE services")
+        # The legacy host/address lists have no reliable observation scope.
+        c.execute("DROP TABLE IF EXISTS hosts")
+
+
 def housekeeping() -> dict:
     """Prune aged rows from every table, then VACUUM when it pays for itself.
 
-    Event tables age out by ``ts``; catalog tables (services/hosts/upnp_devices)
+    Event tables age out by ``ts``; catalog tables
     age out by ``last_seen`` — without that they grow for as long as the
     process runs. VACUUM only runs when free pages exceed a quarter of the
     file, so the write amplification is worth the reclaimed disk.
@@ -276,10 +311,10 @@ def housekeeping() -> dict:
             # gone services age out an hour after their goodbye; live ones get
             # the full retention window.
             c.execute(
-                "DELETE FROM services WHERE last_seen < ? OR (gone = 1 AND last_seen < ?)",
+                "DELETE FROM service_sightings WHERE last_seen < ? OR goodbye_at < ?",
                 (cutoff, now - 3600),
             )
-            c.execute("DELETE FROM hosts WHERE last_seen < ?", (cutoff,))
+            c.execute("DELETE FROM host_sightings WHERE last_seen < ?", (cutoff,))
             c.execute("DELETE FROM upnp_devices WHERE last_seen < ?", (cutoff,))
             c.commit()
             page_count = c.execute("PRAGMA page_count").fetchone()[0]
@@ -362,7 +397,7 @@ def _store_event(c, ev: dict, sensor_id: str, interface: str, now: float):
     """Insert one parsed event (or its derived rows). Raises on malformed
     input; the caller counts the failure and moves on."""
     ts = _clamp_ts(ev.get("ts"), now)
-    vlan = ev.get("vlan", 0)
+    vlan = ev.get("vlan") or 0
     if ev.get("kind") == "igmp":
         for g in ev.get("groups", []):
             c.execute(
@@ -371,12 +406,17 @@ def _store_event(c, ev: dict, sensor_id: str, interface: str, now: float):
             )
         return
     if ev.get("kind") == "ssdp":
+        household = ev.get("rincon") or None
+        sport, dport = ev.get("sport"), ev.get("dport")
+        discovery_port = 6969 if 6969 in (sport, dport) else 1900 if 1900 in (sport, dport) else None
         c.execute(
-            "INSERT INTO ssdp_events (ts,sensor_id,vlan,src_ip,src_mac,dst_ip,dport,method,st,nts,usn,location,server,mcast) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            """INSERT INTO ssdp_events
+               (ts,sensor_id,vlan,src_ip,src_mac,dst_ip,dport,method,st,nts,usn,location,server,mcast,
+                sport,discovery_port,household_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (ts, sensor_id, vlan, ev.get("src_ip"), ev.get("src_mac"), ev.get("dst_ip"),
-             ev.get("dport"), ev.get("method"), ev.get("st"), ev.get("nts"),
+             dport, ev.get("method"), ev.get("st"), ev.get("nts"),
              ev.get("usn"), ev.get("location"), ev.get("server"),
-             1 if ev.get("mcast") else 0),
+             1 if ev.get("mcast") else 0, sport, discovery_port, household),
         )
         usn = ev.get("usn")
         if usn:
@@ -386,14 +426,24 @@ def _store_event(c, ev: dict, sensor_id: str, interface: str, now: float):
             if ev.get("st"):
                 sts.add(ev["st"])
             c.execute(
-                """INSERT INTO upnp_devices (usn,sts,src_ip,src_mac,location,server,first_seen,last_seen,vlan,last_nts)
-                   VALUES (?,?,?,?,?,?,?,?,?,?)
-                   ON CONFLICT(usn) DO UPDATE SET sts=excluded.sts, src_ip=excluded.src_ip,
-                     src_mac=excluded.src_mac, location=COALESCE(excluded.location, upnp_devices.location),
-                     server=COALESCE(excluded.server, upnp_devices.server),
-                     last_seen=excluded.last_seen, last_nts=excluded.last_nts""",
+                """INSERT INTO upnp_devices
+                       (usn,sts,src_ip,src_mac,location,server,first_seen,last_seen,vlan,last_nts,
+                        household_id,discovery_mask)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(usn) DO UPDATE SET sts=excluded.sts,
+                     src_ip=CASE WHEN excluded.last_seen >= last_seen THEN excluded.src_ip ELSE src_ip END,
+                     src_mac=CASE WHEN excluded.last_seen >= last_seen THEN excluded.src_mac ELSE src_mac END,
+                     location=COALESCE(excluded.location, location),
+                     server=COALESCE(excluded.server, server),
+                     first_seen=MIN(first_seen, excluded.first_seen),
+                     vlan=CASE WHEN excluded.last_seen >= last_seen THEN excluded.vlan ELSE vlan END,
+                     last_nts=CASE WHEN excluded.last_seen >= last_seen THEN excluded.last_nts ELSE last_nts END,
+                     last_seen=MAX(last_seen, excluded.last_seen),
+                     household_id=COALESCE(excluded.household_id, household_id),
+                     discovery_mask=discovery_mask | excluded.discovery_mask""",
                 (base, json.dumps(sorted(sts)), ev.get("src_ip"), ev.get("src_mac"),
-                 ev.get("location"), ev.get("server"), ts, ts, vlan, ev.get("nts")),
+                 ev.get("location"), ev.get("server"), ts, ts, vlan, ev.get("nts"),
+                 household, {1900: 1, 6969: 2}.get(discovery_port, 0)),
             )
         if ev.get("nts") == "ssdp:byebye":
             c.execute(
@@ -418,21 +468,21 @@ def _store_event(c, ev: dict, sensor_id: str, interface: str, now: float):
             "INSERT INTO questions (ts,sensor_id,vlan,src_ip,src_mac,name,qtype,unicast_wanted) VALUES (?,?,?,?,?,?,?,?)",
             (ts, sensor_id, vlan, ev.get("src_ip"), ev.get("src_mac"), q["name"], q["qtype"], 1 if q.get("unicast_wanted") else 0),
         )
-    for a in ev.get("answers", []):
+    answers = ev.get("answers", [])
+    for a in answers:
         c.execute(
             "INSERT INTO answers (ts,sensor_id,vlan,src_ip,src_mac,name,rtype,ttl,rdata,section) VALUES (?,?,?,?,?,?,?,?,?,?)",
-            (ts, sensor_id, vlan, ev.get("src_ip"), ev.get("src_mac"), a["name"], a["rtype"], a["ttl"], a["rdata"], a["section"]),
+            (ts, sensor_id, vlan, ev.get("src_ip"), ev.get("src_mac"), a["name"], a["rtype"], a.get("ttl"), a["rdata"], a["section"]),
         )
         # RFC 6762 goodbye: records re-announced with TTL 0
-        if a["ttl"] == 0 and a["rtype"] in ("PTR", "SRV"):
+        if a.get("ttl") == 0 and a["rtype"] in ("PTR", "SRV"):
             what = a["rdata"] if a["rtype"] == "PTR" else a["name"]
             c.execute(
                 "INSERT INTO goodbyes (ts,sensor_id,vlan,src_ip,src_mac,proto,what) VALUES (?,?,?,?,?,?,?)",
                 (ts, sensor_id, vlan, ev.get("src_ip"), ev.get("src_mac"), "mdns", what),
             )
-            inst = what.split(" (")[0].rstrip(".") if a["rtype"] == "PTR" else a["name"].rstrip(".")
-            c.execute("UPDATE services SET gone=1 WHERE instance=?", (inst,))
-    update_services(c, ts, sensor_id, vlan, ev.get("answers", []))
+    if is_resp:
+        update_services(c, ts, sensor_id, vlan, answers, ev["src_ip"], ev["src_mac"])
 
 
 @app.post("/api/events")
@@ -595,73 +645,76 @@ def status():
     }
 
 
-def update_services(c, ts, sensor_id, vlan, answers):
-    """Fold answer records into the service + host tables.
-    
-    Catalog updates use monotonic last_seen: stale replays (ts < existing) don't
-    rewind the catalog, preventing housekeeping from deleting live entries when
-    a sensor replays old buffered data.
-    """
+def base_service_type(name):
+    marker = "._sub."
+    subtype = name.lower().find(marker)
+    return name[subtype + len(marker):] if subtype != -1 else name
+
+
+def update_services(c, ts, sensor_id, vlan, answers, src_ip, src_mac):
+    """Fold records into observations without sharing state between sensors or VLANs."""
     for a in answers:
-        name, rtype, rdata = a["name"], a["rtype"], a["rdata"]
-        if rtype == "PTR" and name.rstrip(".").endswith(".local"):
-            inst = rdata.split(" (")[0] if " (" in rdata else rdata
-            inst = inst.rstrip(".")
-            svc_type = name.rstrip(".")
-            c.execute(
-                """INSERT INTO services (instance, type, first_seen, last_seen, sensor_id, vlan)
-                   VALUES (?,?,?,?,?,?)
-                   ON CONFLICT(instance) DO UPDATE SET
-                     last_seen=MAX(last_seen, excluded.last_seen),
-                     type=CASE WHEN excluded.last_seen > last_seen THEN excluded.type ELSE type END,
-                     sensor_id=CASE WHEN excluded.last_seen > last_seen THEN excluded.sensor_id ELSE sensor_id END,
-                     vlan=CASE WHEN excluded.last_seen > last_seen THEN excluded.vlan ELSE vlan END,
-                     gone=CASE WHEN excluded.last_seen > last_seen THEN 0 ELSE gone END""",
-                (inst, svc_type, ts, ts, sensor_id, vlan),
-            )
+        name, rtype, rdata = a["name"].rstrip("."), a["rtype"], a["rdata"]
+        ttl = a.get("ttl")
+        if rtype == "PTR" and name.endswith(".local"):
+            inst = rdata.rstrip(".")
+            record, fields = "ptr", {"type": base_service_type(name)}
         elif rtype == "SRV":
-            inst = name.rstrip(".")
+            inst = name
             target, _, port = rdata.partition(":")
-            port_num = port.split(" ")[0]
-            c.execute(
-                """INSERT INTO services (instance, host, port, first_seen, last_seen, sensor_id, vlan)
-                   VALUES (?,?,?,?,?,?,?)
-                   ON CONFLICT(instance) DO UPDATE SET
-                     host=CASE WHEN excluded.last_seen > last_seen THEN excluded.host ELSE host END,
-                     port=CASE WHEN excluded.last_seen > last_seen THEN excluded.port ELSE port END,
-                     last_seen=MAX(last_seen, excluded.last_seen),
-                     sensor_id=CASE WHEN excluded.last_seen > last_seen THEN excluded.sensor_id ELSE sensor_id END,
-                     vlan=CASE WHEN excluded.last_seen > last_seen THEN excluded.vlan ELSE vlan END,
-                     gone=CASE WHEN excluded.last_seen > last_seen THEN 0 ELSE gone END""",
-                (inst, target.rstrip("."), port_num, ts, ts, sensor_id, vlan),
-            )
+            record, fields = "srv", {"host": target.rstrip("."), "port": port.split(" ")[0]}
         elif rtype == "TXT":
-            inst = name.rstrip(".")
-            c.execute(
-                """INSERT INTO services (instance, txt, first_seen, last_seen, sensor_id, vlan)
-                   VALUES (?,?,?,?,?,?)
-                   ON CONFLICT(instance) DO UPDATE SET
-                     txt=CASE WHEN excluded.last_seen > last_seen THEN excluded.txt ELSE txt END,
-                     last_seen=MAX(last_seen, excluded.last_seen)""",
-                (inst, rdata, ts, ts, sensor_id, vlan),
-            )
+            inst = name
+            entries = a.get("txt_entries")
+            record, fields = "txt", {
+                "txt": rdata, "txt_entries": json.dumps(entries) if isinstance(entries, list) else None,
+            }
         elif rtype in ("A", "AAAA"):
-            host = name.rstrip(".")
-            row = c.execute("SELECT addresses FROM hosts WHERE hostname=?", (host,)).fetchone()
-            addrs = set(json.loads(row[0])) if row else set()
-            addrs.add(rdata)
             c.execute(
-                """INSERT INTO hosts (hostname, addresses, last_seen) VALUES (?,?,?)
-                   ON CONFLICT(hostname) DO UPDATE SET
-                     addresses=CASE WHEN excluded.last_seen > last_seen THEN excluded.addresses ELSE addresses END,
-                     last_seen=MAX(last_seen, excluded.last_seen)""",
-                (host, json.dumps(sorted(addrs)), ts),
+                """INSERT INTO host_sightings (hostname, sensor_id, vlan, address, last_seen, ttl)
+                   VALUES (?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(hostname, sensor_id, vlan, address) DO UPDATE SET
+                     last_seen=excluded.last_seen, ttl=excluded.ttl
+                   WHERE excluded.last_seen > host_sightings.last_seen
+                      OR (excluded.last_seen = host_sightings.last_seen
+                          AND (host_sightings.ttl IS NOT 0 OR excluded.ttl = 0))""",
+                (name, sensor_id, vlan, rdata, ts, ttl),
             )
-            # attach addresses to services pointing at this host
-            c.execute(
-                """UPDATE services SET addresses=? WHERE host=?""",
-                (json.dumps(sorted(addrs)), host),
-            )
+            continue
+        else:
+            continue
+
+        if ttl == 0 and record != "txt":
+            c.execute("""
+                INSERT INTO service_sightings (instance, sensor_id, vlan, first_seen, last_seen, goodbye_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(instance, sensor_id, vlan) DO UPDATE SET
+                    last_seen=MAX(last_seen, excluded.last_seen), goodbye_at=excluded.goodbye_at
+                WHERE excluded.goodbye_at >= MAX(COALESCE(ptr_seen, 0), COALESCE(srv_seen, 0),
+                                                  COALESCE(goodbye_at, 0))
+            """, (inst, sensor_id, vlan, ts, ts, ts))
+            continue
+
+        seen = f"{record}_seen"
+        fields.update({seen: ts, f"{record}_ttl": ttl})
+        if inst.lower().endswith(sonos.INSTANCE_SUFFIX):
+            fields.update(src_ip=src_ip, src_mac=src_mac)
+        if record != "txt":
+            goodbye_guard = "AND (goodbye_at IS NULL OR excluded.last_seen > goodbye_at)"
+            revive = ", goodbye_at=NULL"
+        else:
+            goodbye_guard = ""
+            revive = ""
+        c.execute(f"""
+            INSERT INTO service_sightings
+                (instance, sensor_id, vlan, first_seen, last_seen, {", ".join(fields)})
+            VALUES (?, ?, ?, ?, ?, {", ".join("?" for _ in fields)})
+            ON CONFLICT(instance, sensor_id, vlan) DO UPDATE SET
+                first_seen=MIN(first_seen, excluded.first_seen),
+                last_seen=MAX(last_seen, excluded.last_seen),
+                {", ".join(f"{key}=excluded.{key}" for key in fields)}{revive}
+            WHERE ({seen} IS NULL OR excluded.{seen} >= {seen}) {goodbye_guard}
+        """, (inst, sensor_id, vlan, ts, ts, *fields.values()))
 
 
 # ---------- API ----------
@@ -675,7 +728,9 @@ def summary():
     p1m = row("SELECT COUNT(*) n FROM packets WHERE ts > ?", now - 60)["n"]
     p5m = row("SELECT COUNT(*) n FROM packets WHERE ts > ?", now - 300)["n"]
     talkers = row("SELECT COUNT(DISTINCT src_ip) n FROM packets WHERE ts > ?", now - 300)["n"]
-    services = row("SELECT COUNT(*) n FROM services WHERE last_seen > ?", now - 86400)["n"]
+    services = row(
+        "SELECT COUNT(DISTINCT instance) n FROM service_sightings WHERE last_seen > ?", now - 86400
+    )["n"]
     # Per-sensor liveness lives in the `sensors` registry (served by /api/status,
     # upserted on every ingest + heartbeat). The old unbounded GROUP BY over
     # `packets` here was a full scan on every 5s poll that nothing consumed.
@@ -725,21 +780,169 @@ def talkers(minutes: int = Query(60, le=1440)):
     }
 
 
+def service_sightings(c, now, since=0):
+    return c.execute("""
+        WITH sightings AS (
+            SELECT *, srv_seen + COALESCE(srv_ttl, :default_ttl) AS srv_expires_at
+              FROM service_sightings WHERE last_seen >= :since
+        )
+        SELECT s.instance, s.type,
+               CASE WHEN s.srv_expires_at > :now THEN s.host END AS host,
+               CASE WHEN s.srv_expires_at > :now THEN s.port END AS port,
+               s.txt, s.first_seen, s.last_seen,
+               s.sensor_id, s.vlan, (s.goodbye_at IS NOT NULL) AS gone,
+               CASE WHEN s.ptr_seen IS NOT NULL THEN s.ptr_ttl
+                    WHEN s.srv_seen IS NOT NULL THEN s.srv_ttl
+                    ELSE s.txt_ttl END AS ttl,
+               COALESCE(s.ptr_seen + COALESCE(s.ptr_ttl, :default_ttl),
+                        s.srv_expires_at,
+                        s.txt_seen + COALESCE(s.txt_ttl, :default_ttl),
+                        s.last_seen + :default_ttl) AS expires_at,
+               (SELECT json_group_array(address) FROM host_sightings h
+                WHERE h.hostname = s.host AND h.sensor_id = s.sensor_id AND h.vlan = s.vlan
+                  AND s.srv_expires_at > :now
+                  AND h.last_seen + COALESCE(h.ttl, :default_ttl) > :now) AS addresses
+          FROM sightings s
+         ORDER BY s.instance, s.last_seen DESC, s.sensor_id, s.vlan
+    """, {"default_ttl": DEFAULT_RECORD_TTL, "now": now, "since": since})
+
+
+def primary_sighting_rank(sighting, now):
+    status = 2 if sighting["gone"] else 1 if sighting["expires_at"] <= now else 0
+    missing_endpoint = status == 0 and not (sighting["host"] or sighting["addresses"])
+    return status, missing_endpoint, -sighting["last_seen"]
+
+
 @app.get("/api/services")
 def services():
-    c = db()
-    rows = c.execute(
-        """SELECT s.instance, s.type, s.host, s.port, s.addresses, s.txt,
-                  s.first_seen, s.last_seen, s.vlan, s.gone
-           FROM services s ORDER BY s.type, s.instance"""
-    ).fetchall()
     now = time.time()
-    return {
-        "services": [
-            {**dict(r), "addresses": json.loads(r["addresses"]) if r["addresses"] else [],
-             "stale": r["last_seen"] < now - 4500}  # typical mDNS record TTL is 75min
-            for r in rows
+    by_instance = {}
+    for row in service_sightings(db(), now):
+        sighting = {**dict(row), "addresses": sorted(json.loads(row["addresses"])),
+                    "stale": row["expires_at"] <= now}
+        by_instance.setdefault(row["instance"], []).append(sighting)
+
+    catalog = []
+    for sightings in by_instance.values():
+        # Keep a single compatibility row, but do not hide a service still
+        # visible elsewhere because its most recent observation was a goodbye.
+        primary = min(sightings, key=lambda s: primary_sighting_rank(s, now))
+        catalog.append({**primary, "first_seen": min(s["first_seen"] for s in sightings),
+                        "sightings": sightings})
+    return {"services": sorted(catalog, key=lambda s: (s["type"] or "", s["instance"]))}
+
+
+@app.get("/api/map/matrix")
+def propagation_matrix(
+    service_type: str = "", search: str = "", include_stale: bool = True,
+    window: int = Query(60, ge=1, le=1440),
+):
+    """Passive mDNS observations and sensor coverage, with window in minutes."""
+    c = db()
+    now = time.time()
+    since = now - window * 60
+    sensors = {r["sensor_id"] for r in c.execute("SELECT sensor_id FROM sensors")}
+    traffic = c.execute("""
+        SELECT sensor_id, vlan, MAX(last_seen) AS last_seen FROM (
+            SELECT sensor_id, vlan, MAX(ts) AS last_seen FROM packets GROUP BY sensor_id, vlan
+            UNION ALL
+            SELECT sensor_id, vlan, MAX(ts) FROM igmp_events GROUP BY sensor_id, vlan
+            UNION ALL
+            SELECT sensor_id, vlan, MAX(ts) FROM ssdp_events GROUP BY sensor_id, vlan
+        ) GROUP BY sensor_id, vlan
+    """)
+    columns = {}
+
+    def point(vlan, sensor_id):
+        return f"vlan:{vlan}" if vlan else f"sensor:{sensor_id}"
+
+    for n in unifi.networks():
+        vlan = n["vlan"]
+        columns[point(vlan, None)] = {
+            "vlan": vlan, "label": n["name"] or f"VLAN {vlan}", "sensor_ids": set(),
+        }
+    reporting = set()
+    for r in traffic:
+        vlan, sensor_id = r["vlan"] or None, r["sensor_id"]
+        reporting.add(sensor_id)
+        label = f"VLAN {vlan}" if vlan else f"{sensor_id} · VLAN unknown"
+        col = columns.setdefault(point(vlan, sensor_id), {"vlan": vlan, "label": label, "sensor_ids": set()})
+        if r["last_seen"] >= since:
+            col["sensor_ids"].add(sensor_id)
+    for sensor_id in sensors - reporting:
+        columns[point(None, sensor_id)] = {
+            "vlan": None, "label": f"{sensor_id} · VLAN unknown", "sensor_ids": set(),
+        }
+
+    for key, column in columns.items():
+        column.update(id=key, coverage="covered" if column["sensor_ids"] else "no_sensor",
+                      sensor_ids=sorted(column["sensor_ids"]))
+    ordered = sorted(columns.values(), key=lambda col: (col["vlan"] is None, col["vlan"] or 0, col["id"]))
+    grouped = {}
+    for r in service_sightings(c, now, since):
+        key = point(r["vlan"], r["sensor_id"])
+        if key not in columns or r["sensor_id"] not in columns[key]["sensor_ids"]:
+            continue
+        sighting = dict(r)
+        sighting["addresses"] = json.loads(r["addresses"])
+        sighting["status"] = "departed" if r["gone"] else "stale" if r["expires_at"] <= now else "active"
+        grouped.setdefault(r["instance"], {}).setdefault(key, []).append(sighting)
+
+    def rank(sighting):
+        return ("active", "stale", "departed").index(sighting["status"]), -sighting["last_seen"]
+
+    result = []
+    types = set()
+    multi_vlan = single_vlan = 0
+    search = search.strip().casefold()
+    service_type = service_type.rstrip(".").casefold()
+    for instance, by_point in grouped.items():
+        sightings = [s for values in by_point.values() for s in values]
+        if not include_stale and not any(s["status"] == "active" for s in sightings):
+            continue
+        primary = min(sightings, key=lambda s: primary_sighting_rank(s, now))
+        type_name = next((s["type"] for s in sorted(sightings, key=rank) if s["type"]), None)
+        if type_name:
+            types.add(type_name)
+        if service_type and service_type != (type_name or "").casefold():
+            continue
+        ip = min(primary["addresses"], default=None)
+        client = unifi.lookup(ip=ip) if ip else None
+        fields = [instance, type_name, client and client.get("name")] + [
+            value for s in sightings for value in [s["host"], *s["addresses"]]
         ]
+        if search and not any(search in value.casefold() for value in fields if value):
+            continue
+        cells = {}
+        for column in ordered:
+            values = by_point.get(column["id"])
+            if values:
+                selected = min(values, key=rank)
+                cells[column["id"]] = {
+                    "state": "observed", "status": selected["status"],
+                    "last_seen": max(s["last_seen"] for s in values),
+                    "ttl": selected["ttl"],
+                    "addresses": sorted({ip for s in values for ip in s["addresses"]}),
+                    "sensor_ids": sorted({s["sensor_id"] for s in values}),
+                }
+            else:
+                cells[column["id"]] = {
+                    "state": "not_observed" if column["coverage"] == "covered" else "no_sensor_coverage",
+                }
+        vlan_count = sum(columns[key]["vlan"] is not None for key in by_point)
+        multi_vlan += vlan_count > 1
+        single_vlan += vlan_count == 1
+        result.append({"instance": instance, "type": type_name, "host": primary["host"],
+                       "primary_ip": ip, "client": client, "cells": cells})
+    return {
+        "window_minutes": window, "columns": ordered, "service_types": sorted(types),
+        "services": sorted(result, key=lambda s: (s["type"] or "", s["instance"])),
+        "summary": {
+            "total_services": len(result),
+            "covered_vlans": sum(col["vlan"] is not None and col["coverage"] == "covered" for col in ordered),
+            "uncovered_vlans": sum(col["vlan"] is not None and col["coverage"] == "no_sensor" for col in ordered),
+            "multi_vlan_services": multi_vlan, "single_vlan_services": single_vlan,
+        },
     }
 
 
@@ -755,12 +958,16 @@ def questions(minutes: int = Query(30, le=1440)):
            GROUP BY name, qtype ORDER BY n DESC LIMIT 50""",
         (since,),
     ).fetchall()
-    known = {r[0] for r in c.execute("SELECT type FROM services UNION SELECT instance FROM services")}
-    hosts = {r[0] for r in c.execute("SELECT hostname FROM hosts")}
+    known = {r[0] for r in c.execute(
+        "SELECT type FROM service_sightings UNION SELECT instance FROM service_sightings"
+    )}
+    hosts = {r[0] for r in c.execute("SELECT DISTINCT hostname FROM host_sightings")}
     out = []
     for r in rows:
-        base = r["name"].rstrip(".")
-        answered = base in known or base in hosts
+        name = r["name"].rstrip(".")
+        answered = name in known or name in hosts or (
+            r["qtype"] == "PTR" and base_service_type(name) in known
+        )
         out.append({**dict(r), "known_answer": answered})
     return {"questions": out}
 
@@ -807,30 +1014,29 @@ def igmp(minutes: int = Query(60, le=1440)):
 
 @app.get("/api/memberships")
 def memberships():
-    """Current multicast group membership estimate: per (src_ip, group, vlan),
-    the latest event wins — join/report = member, leave = gone. SQLite's bare
-    columns ride along with the MAX(ts) row, so action/record are the latest."""
+    """Current multicast group membership estimate: per (src_ip, group, observation point),
+    the latest membership event wins; router queries are not membership events."""
     c = db()
     rows = c.execute(
-        """SELECT src_ip, src_mac, group_addr, vlan, action, record,
-                  MAX(ts) last_event, COUNT(*) events
-           FROM igmp_events
-           GROUP BY src_ip, group_addr, vlan"""
+        """SELECT src_ip, group_addr, vlan, untagged_sensor FROM (
+               SELECT src_ip, group_addr, COALESCE(vlan, 0) AS vlan, action,
+                      CASE WHEN COALESCE(vlan, 0) = 0 THEN sensor_id END AS untagged_sensor,
+                      ROW_NUMBER() OVER (
+                          PARTITION BY src_ip, group_addr, COALESCE(vlan, 0),
+                                       CASE WHEN COALESCE(vlan, 0) = 0 THEN sensor_id END
+                          ORDER BY ts DESC, id DESC
+                      ) AS latest
+               FROM igmp_events WHERE action IN ('join', 'report', 'leave')
+           ) WHERE latest = 1 AND action IN ('join', 'report')"""
     ).fetchall()
     groups = {}
     for r in rows:
-        m = dict(r)
-        if m["action"] == "query":
-            continue  # queries come from routers, not listeners
-        if m["action"] in ("join", "report"):
-            groups.setdefault(m["group_addr"], []).append(m["src_ip"])
-        # leave/done records are intentionally not surfaced here: the IGMP
-        # events panel already shows raw leave activity, and a separate "left"
-        # list was dead payload nothing consumed.
+        groups.setdefault((r["group_addr"], r["vlan"], r["untagged_sensor"] or ""), []).append(r["src_ip"])
     summary = [
-        {"group": g, "members": len(set(v)), "member_ips": sorted(set(v)),
-         "members_named": [unifi.lookup(ip=ip) or ip for ip in sorted(set(v))]}
-        for g, v in sorted(groups.items())
+        {"group": group, "vlan": vlan, "members": len(ips), "member_ips": sorted(ips),
+         **({"sensor_id": sensor_id} if sensor_id else {}),
+         "members_named": [unifi.lookup(ip=ip) or ip for ip in sorted(ips)]}
+        for (group, vlan, sensor_id), ips in sorted(groups.items())
     ]
     return {"groups": summary}
 
@@ -907,13 +1113,17 @@ def alerts():
         })
     # unicast-destined mdns to port 5353 is fine; flag storms of queries with no answers
     for r in c.execute(
-        """SELECT name, COUNT(*) n, COUNT(DISTINCT src_ip) askers FROM questions
+        """SELECT name, COUNT(*) n, COUNT(DISTINCT src_ip) askers, MAX(qtype = 'PTR') AS has_ptr
+           FROM questions
            WHERE ts > ? GROUP BY name HAVING n > 60 ORDER BY n DESC LIMIT 10""",
         (now - 600,),
     ):
+        name = r["name"].rstrip(".")
+        base = base_service_type(name) if r["has_ptr"] else name
         known = c.execute(
-            "SELECT 1 FROM services WHERE instance=? OR type=? LIMIT 1", (r["name"].rstrip("."), r["name"].rstrip(".")
-        )).fetchone()
+            "SELECT 1 FROM service_sightings WHERE instance=? OR type IN (?, ?) LIMIT 1",
+            (name, name, base),
+        ).fetchone()
         if not known:
             out.append({
                 "severity": "medium",
@@ -969,8 +1179,8 @@ def ssdp(minutes: int = Query(60, le=1440)):
     c = db()
     since = time.time() - minutes * 60
     rows = c.execute(
-        """SELECT ts, sensor_id, vlan, src_ip, src_mac, dst_ip, dport,
-                  method, st, nts, usn, location, server, mcast
+        """SELECT ts, sensor_id, vlan, src_ip, src_mac, dst_ip, sport, dport,
+                  method, st, nts, usn, location, server, mcast, household_id, discovery_port
            FROM ssdp_events WHERE ts > ? ORDER BY ts DESC LIMIT 300""",
         (since,),
     ).fetchall()
@@ -985,13 +1195,47 @@ def upnp():
     rows = c.execute("SELECT * FROM upnp_devices ORDER BY src_ip").fetchall()
     return {
         "devices": [
-            {**{k: v for k, v in dict(r).items() if k != "sts"},
+            {**{k: v for k, v in dict(r).items() if k not in ("sts", "discovery_mask")},
              "sts": json.loads(r["sts"]) if r["sts"] else [],
+             "discovery_ports": [port for bit, port in ((1, 1900), (2, 6969))
+                                 if r["discovery_mask"] & bit],
              "bye": r["last_nts"] == "ssdp:byebye",
              "client": unifi.lookup(mac=r["src_mac"], ip=r["src_ip"])}
             for r in rows
         ]
     }
+
+
+@app.get("/api/sonos")
+def sonos_diagnostics(minutes: int = Query(60, ge=1, le=1440)):
+    """Sonos discovery evidence observed in the selected window; no device requests."""
+    c = db()
+    since = time.time() - minutes * 60
+    mdns = c.execute("""
+        SELECT s.*, (SELECT json_group_array(h.address) FROM host_sightings h
+                      WHERE h.hostname = s.host AND h.sensor_id = s.sensor_id AND h.vlan = s.vlan
+                        AND h.last_seen >= :since AND h.ttl IS NOT 0) AS addresses
+          FROM service_sightings s
+         WHERE s.last_seen >= :since AND substr(lower(s.instance), -length(:suffix)) = :suffix
+           AND (s.ptr_seen >= :since OR s.srv_seen >= :since
+                OR (s.txt_seen >= :since AND s.txt_ttl IS NOT 0))
+    """, {"since": since, "suffix": sonos.INSTANCE_SUFFIX}).fetchall()
+    ssdp = c.execute("""
+        SELECT e.vlan, e.sensor_id, e.src_ip, e.src_mac, e.usn, e.st, e.server, e.location,
+               COALESCE(e.household_id, u.household_id) AS household_id,
+               COALESCE(e.discovery_port,
+                        CASE WHEN e.dport IN (1900, 6969) THEN e.dport END) AS discovery_port,
+               MAX(e.ts) AS last_seen
+          FROM ssdp_events e LEFT JOIN upnp_devices u
+            ON u.usn = CASE WHEN instr(e.usn, '::') > 0 THEN substr(e.usn, 1, instr(e.usn, '::') - 1)
+                            ELSE e.usn END
+         WHERE e.ts >= ? AND e.method IN ('notify', 'response')
+           AND (e.nts IS NULL OR e.nts != 'ssdp:byebye')
+         GROUP BY e.vlan, e.sensor_id, e.src_ip, e.src_mac, e.usn, e.st, e.server, e.location,
+                  COALESCE(e.household_id, u.household_id),
+                  COALESCE(e.discovery_port, CASE WHEN e.dport IN (1900, 6969) THEN e.dport END)
+    """, (since,)).fetchall()
+    return {"window_minutes": minutes, "households": sonos.households(mdns, ssdp, unifi.lookup)}
 
 
 @app.get("/api/goodbyes")

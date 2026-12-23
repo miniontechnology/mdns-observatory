@@ -63,7 +63,7 @@ RECORD_ACTION = {
     1: ("MODE_IS_INCLUDE", "join"),
     2: ("MODE_IS_EXCLUDE", "join"),
     3: ("CHANGE_TO_INCLUDE_MODE", "join"),
-    4: ("CHANGE_TO_EXCLUDE_MODE", "leave"),
+    4: ("CHANGE_TO_EXCLUDE_MODE", "join"),
     5: ("ALLOW_NEW_SOURCES", "join"),
     6: ("BLOCK_OLD_SOURCES", "leave"),
 }
@@ -96,7 +96,7 @@ def rdata_summary(rr) -> str:
     rd = rr.rdata
     try:
         if rtype == 16:  # TXT
-            return " ".join(s.decode("utf-8", "replace") for s in rd.strings)
+            return " ".join(s.decode("utf-8", "replace") for s in rd.data)
         if rtype == 33:  # SRV
             return f"{label(str(rd.target))}:{rd.port} (pri={rd.priority},w={rd.weight})"
         return label(str(rd))
@@ -119,21 +119,27 @@ def parse_igmp(data: bytes, l4: int, is_v6: bool):
 
     groups = []
     if mtype in (0x22, 143):  # v3/v2 report: group records follow
-        if len(data) < l4 + 8 + 4:
-            return None
-        nrec = struct.unpack("!H", data[l4 + 8 + 2 : l4 + 8 + 4])[0]
-        pos = l4 + 8 + 4
+        nrec = struct.unpack_from("!H", data, l4 + 6)[0]
+        pos = l4 + 8
         for _ in range(min(nrec, 50)):
             if len(data) < pos + 4 + addr_len:
                 break
             rtype, auxlen, nsrc = data[pos], data[pos + 1], struct.unpack("!H", data[pos + 2 : pos + 4])[0]
+            end = pos + 4 + addr_len * (1 + nsrc) + 4 * auxlen
+            if len(data) < end:
+                break
             grp = inet(*inet_args, data[pos + 4 : pos + 4 + addr_len])
             rname, action = RECORD_ACTION.get(rtype, (f"type_{rtype}", "report"))
+            if rtype in (1, 3) and nsrc == 0:
+                action = "leave"
             groups.append({"group": grp, "action": action, "record": rname})
-            pos += 4 + addr_len + 4 * (nsrc + auxlen)
+            pos = end
     else:
         # v1/v2 style: group address sits in the header
-        grp = inet(*inet_args, data[l4 + 4 : l4 + 4 + addr_len])
+        addr_offset = l4 + (8 if is_v6 else 4)
+        if len(data) < addr_offset + addr_len:
+            return None
+        grp = inet(*inet_args, data[addr_offset : addr_offset + addr_len])
         action = {"query": "query", "v1_done": "leave", "v2_leave": "leave"}.get(name, "join")
         groups.append({"group": grp, "action": action, "record": name})
     return groups
@@ -282,6 +288,9 @@ def parse_packet(data: bytes):
             "ttl": rr.ttl,
             "rdata": rdata_summary(rr),
             "section": sec,
+            **({"txt_entries": [s.decode("utf-8", "replace") for s in rr.rdata.data]}
+               if rr.rtype == QTYPE.TXT and str(rr.rname).lower().endswith("._sonos._tcp.local.")
+               else {}),
         }
         for sec, rrs in (("answer", dns.rr), ("authority", dns.auth), ("additional", dns.ar))
         for rr in rrs

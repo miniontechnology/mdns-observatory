@@ -8,7 +8,7 @@ os.environ.setdefault("COLLECTOR_URL", "http://localhost:8053")
 os.environ.setdefault("INTERFACE", "eth0")
 import sensor  # noqa: E402
 
-from dnslib import DNSHeader, DNSQuestion, DNSRecord, PTR, QTYPE, RR  # noqa: E402
+from dnslib import DNSHeader, DNSQuestion, DNSRecord, PTR, QTYPE, RR, TXT  # noqa: E402
 
 SMAC = b"\x02\x00\x00\x00\x00\x11"
 DMAC = b"\x01\x00\x5e\x00\x00\xfb"
@@ -37,6 +37,22 @@ def test_mdns_goodbye_ttl0_answer():
     rr.add_answer(RR("_sonos._tcp.local", QTYPE.PTR, ttl=0, rdata=PTR("SonosZP._sonos._tcp.local")))
     ev = sensor.parse_packet(frame_v4(17, rr.pack()))
     assert ev and ev["answers"][0]["ttl"] == 0
+
+
+def test_sonos_txt_preserves_record_boundaries():
+    rr = DNSRecord(DNSHeader(qr=1))
+    entries = ["room=Living Room x=y", "hhid=Sonos_example", "protovers=1.47.1"]
+    rr.add_answer(RR("Speaker._sonos._tcp.local", QTYPE.TXT, ttl=120, rdata=TXT(entries)))
+    ev = sensor.parse_packet(frame_v4(17, rr.pack()))
+    assert ev["answers"][0]["txt_entries"] == entries
+
+
+def test_sonos_ssdp_6969_household_header():
+    payload = (b"HTTP/1.1 200 OK\r\nST: urn:schemas-upnp-org:device:ZonePlayer:1\r\n"
+               b"X-RINCON-HOUSEHOLD: Sonos_example\r\n\r\n")
+    ev = sensor.parse_packet(frame_v4(17, payload, sport=6969, dport=52344))
+    assert ev["rincon"] == "Sonos_example"
+    assert (ev["sport"], ev["dport"]) == (6969, 52344)
 
 
 def test_ssdp_msearch():
@@ -71,6 +87,28 @@ def test_igmp_v2_report():
     ev = sensor.parse_packet(frame_v4(2, pkt))
     assert ev and ev["kind"] == "igmp"
     assert ev["groups"][0]["group"] == "224.0.0.251" and ev["groups"][0]["action"] == "join"
+
+
+def test_igmp_v3_single_record():
+    header = struct.pack("!BBHHH", 0x22, 0, 0, 0, 1)
+    record = struct.pack("!BBH4s", 2, 0, 0, b"\xe0\x00\x00\xfb")
+    event = sensor.parse_packet(frame_v4(2, header + record))
+    assert event["groups"] == [
+        {"group": "224.0.0.251", "action": "join", "record": "MODE_IS_EXCLUDE"},
+    ]
+    assert sensor.parse_packet(frame_v4(2, header + record[:-1])) is None
+
+
+def test_igmp_v3_include_and_exclude_actions():
+    header = struct.pack("!BBHHH", 0x22, 0, 0, 0, 1)
+    for rtype, sources, action in (
+        (1, b"", "leave"), (2, b"", "join"),
+        (3, b"", "leave"), (4, b"", "join"),
+        (1, b"\xc0\x00\x02\x01", "join"), (3, b"\xc0\x00\x02\x01", "join"),
+    ):
+        record = struct.pack("!BBH4s", rtype, 0, len(sources) // 4, b"\xe0\x00\x00\xfb")
+        event = sensor.parse_packet(frame_v4(2, header + record + sources))
+        assert event["groups"][0]["action"] == action
 
 
 def test_non_matching_port_ignored():
