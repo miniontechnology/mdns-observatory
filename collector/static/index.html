@@ -731,7 +731,7 @@ async function refreshSlow() {
       || '<tr><td colspan="5" class="muted">no queries yet</td></tr>';
     setCount('cnt-multicast', mb.groups.length);
     $('groups').innerHTML = mb.groups.map(g => `<tr>
-      <td class="mono wrap">${esc(g.group)}</td><td>${esc(g.vlan)}</td><td>${g.members}</td>
+      <td class="mono wrap">${esc(g.group)}</td><td>${g.sensor_id ? esc(g.sensor_id) + ' · VLAN unknown' : esc(g.vlan)}</td><td>${g.members}</td>
       <td class="wrap mono muted">${(g.members_named || g.member_ips).map(m => typeof m === 'object' ? hostLink(m.ip, nm(m, m.ip)) : hostLink(m, esc(m))).join(', ')}</td></tr>`).join('')
       || '<tr><td colspan="4" class="muted">no membership seen yet</td></tr>';
     $('igmp').innerHTML = ig.events.slice(0, 25).map(e => `<tr>

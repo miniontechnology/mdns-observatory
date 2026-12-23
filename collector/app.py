@@ -1001,25 +1001,29 @@ def igmp(minutes: int = Query(60, le=1440)):
 
 @app.get("/api/memberships")
 def memberships():
-    """Current multicast group membership estimate: per (src_ip, group, vlan),
+    """Current multicast group membership estimate: per (src_ip, group, observation point),
     the latest membership event wins; router queries are not membership events."""
     c = db()
     rows = c.execute(
-        """SELECT src_ip, group_addr, vlan FROM (
+        """SELECT src_ip, group_addr, vlan, untagged_sensor FROM (
                SELECT src_ip, group_addr, COALESCE(vlan, 0) AS vlan, action,
+                      CASE WHEN COALESCE(vlan, 0) = 0 THEN sensor_id END AS untagged_sensor,
                       ROW_NUMBER() OVER (
-                          PARTITION BY src_ip, group_addr, COALESCE(vlan, 0) ORDER BY ts DESC, id DESC
+                          PARTITION BY src_ip, group_addr, COALESCE(vlan, 0),
+                                       CASE WHEN COALESCE(vlan, 0) = 0 THEN sensor_id END
+                          ORDER BY ts DESC, id DESC
                       ) AS latest
                FROM igmp_events WHERE action IN ('join', 'report', 'leave')
            ) WHERE latest = 1 AND action IN ('join', 'report')"""
     ).fetchall()
     groups = {}
     for r in rows:
-        groups.setdefault((r["group_addr"], r["vlan"]), []).append(r["src_ip"])
+        groups.setdefault((r["group_addr"], r["vlan"], r["untagged_sensor"] or ""), []).append(r["src_ip"])
     summary = [
         {"group": group, "vlan": vlan, "members": len(ips), "member_ips": sorted(ips),
+         **({"sensor_id": sensor_id} if sensor_id else {}),
          "members_named": [unifi.lookup(ip=ip) or ip for ip in sorted(ips)]}
-        for (group, vlan), ips in sorted(groups.items())
+        for (group, vlan, sensor_id), ips in sorted(groups.items())
     ]
     return {"groups": summary}
 

@@ -225,6 +225,25 @@ def test_memberships_ignore_queries_and_keep_vlan(client):
     assert [g["vlan"] for g in client.get("/api/memberships").json()["groups"]] == [20]
 
 
+def test_untagged_memberships_keep_sensors_separate(client):
+    ip = "192.0.2.50"
+    group = "224.0.0.251"
+    now = time.time()
+
+    def event(action, ts):
+        return {"kind": "igmp", "src_ip": ip, "src_mac": "aa:bb:cc:dd:ee:ff",
+                "vlan": 0, "ts": ts, "groups": [{"group": group, "action": action, "record": action}]}
+
+    for sensor_id in ("east", "west"):
+        _ingest(client, [event("join", now)], sensor_id=sensor_id)
+    groups = client.get("/api/memberships").json()["groups"]
+    assert [(g["vlan"], g["sensor_id"], g["member_ips"]) for g in groups] == [
+        (0, "east", [ip]), (0, "west", [ip]),
+    ]
+    _ingest(client, [event("leave", now + 1)], sensor_id="east")
+    assert client.get("/api/memberships").json()["groups"] == [groups[1]]
+
+
 def test_map_matrix_distinguishes_observed_not_observed_and_no_coverage(client, monkeypatch):
     unifi = sys.modules["app"].unifi
     monkeypatch.setattr(unifi, "networks", lambda: [
