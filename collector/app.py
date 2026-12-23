@@ -645,6 +645,12 @@ def status():
     }
 
 
+def base_service_type(name):
+    marker = "._sub."
+    subtype = name.lower().find(marker)
+    return name[subtype + len(marker):] if subtype != -1 else name
+
+
 def update_services(c, ts, sensor_id, vlan, answers, src_ip, src_mac):
     """Fold records into observations without sharing state between sensors or VLANs."""
     for a in answers:
@@ -652,8 +658,7 @@ def update_services(c, ts, sensor_id, vlan, answers, src_ip, src_mac):
         ttl = a.get("ttl")
         if rtype == "PTR" and name.endswith(".local"):
             inst = rdata.rstrip(".")
-            subtype = name.lower().find("._sub.")
-            record, fields = "ptr", {"type": name[subtype + len("._sub."):] if subtype != -1 else name}
+            record, fields = "ptr", {"type": base_service_type(name)}
         elif rtype == "SRV":
             inst = name
             target, _, port = rdata.partition(":")
@@ -959,8 +964,10 @@ def questions(minutes: int = Query(30, le=1440)):
     hosts = {r[0] for r in c.execute("SELECT DISTINCT hostname FROM host_sightings")}
     out = []
     for r in rows:
-        base = r["name"].rstrip(".")
-        answered = base in known or base in hosts
+        name = r["name"].rstrip(".")
+        answered = name in known or name in hosts or (
+            r["qtype"] == "PTR" and base_service_type(name) in known
+        )
         out.append({**dict(r), "known_answer": answered})
     return {"questions": out}
 
@@ -1106,14 +1113,17 @@ def alerts():
         })
     # unicast-destined mdns to port 5353 is fine; flag storms of queries with no answers
     for r in c.execute(
-        """SELECT name, COUNT(*) n, COUNT(DISTINCT src_ip) askers FROM questions
+        """SELECT name, COUNT(*) n, COUNT(DISTINCT src_ip) askers, MAX(qtype = 'PTR') AS has_ptr
+           FROM questions
            WHERE ts > ? GROUP BY name HAVING n > 60 ORDER BY n DESC LIMIT 10""",
         (now - 600,),
     ):
+        name = r["name"].rstrip(".")
+        base = base_service_type(name) if r["has_ptr"] else name
         known = c.execute(
-            "SELECT 1 FROM service_sightings WHERE instance=? OR type=? LIMIT 1",
-            (r["name"].rstrip("."), r["name"].rstrip(".")
-        )).fetchone()
+            "SELECT 1 FROM service_sightings WHERE instance=? OR type IN (?, ?) LIMIT 1",
+            (name, name, base),
+        ).fetchone()
         if not known:
             out.append({
                 "severity": "medium",

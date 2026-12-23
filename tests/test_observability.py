@@ -128,6 +128,26 @@ def test_catalog_uses_base_type_for_subtype_ptrs(client, ptr_order):
     assert [row["instance"] for row in result["services"]] == [instance.rstrip(".")]
 
 
+def test_subtype_browse_query_checks_catalog_for_base_type(client):
+    known = "_tv._sub._airplay._tcp.local."
+    unknown = "_printer._sub._ipp._tcp.local."
+    event = _mdns("192.0.2.50", "aa:bb:cc:dd:ee:ff", is_response=0, questions=[
+        {"name": name, "qtype": "PTR"} for name in (known, unknown)
+    ])
+    assert _ingest(client, [event] * 61)["accepted"] == 61
+    assert not any(q["known_answer"] for q in client.get("/api/questions").json()["questions"])
+
+    advertisement = _mdns("192.0.2.51", "aa:bb:cc:dd:ee:aa", answers=[
+        _rr(known, "PTR", "Living Room._airplay._tcp.local."),
+    ])
+    _ingest(client, [advertisement])
+
+    questions = client.get("/api/questions").json()["questions"]
+    assert {q["name"]: q["known_answer"] for q in questions} == {known: True, unknown: False}
+    alert, = [a for a in client.get("/api/alerts").json()["alerts"] if a["kind"] == "unanswered_queries"]
+    assert unknown in alert["detail"]
+
+
 def test_expired_srv_endpoint_does_not_outlive_active_ptr(client):
     event = _announcement(10, time.time() - 30)
     event["answers"][1]["ttl"] = 20
