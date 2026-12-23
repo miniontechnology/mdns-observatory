@@ -82,6 +82,12 @@
             border: 1px solid var(--border); border-radius: 6px; color: var(--text);
             font: inherit; font-size: 13px; }
   .svc-controls input[type="search"]:focus { outline: none; border-color: var(--accent); }
+  .svc-controls select { padding: 6px; color: var(--text); background: var(--bg);
+                         border: 1px solid var(--border); border-radius: 6px; }
+  #map-table { overflow-x: auto; }
+  #map-table button { cursor: pointer; font: inherit; border: 0; }
+  #map-table button.hostlink { background: none; padding: 0; text-align: left; }
+  #map-detail { margin: 8px 0; }
   .toggle { color: var(--dim); font-size: 12px; display: flex; gap: 6px;
             align-items: center; white-space: nowrap; cursor: pointer; }
   /* clickable host drill-down: any IP/MAC cell opens the per-host panel */
@@ -193,7 +199,7 @@
       <div class="card">
         <h2>Multicast groups</h2>
         <table>
-          <thead><tr><th class="wrap">Group</th><th>Members</th><th class="wrap">Member IPs</th></tr></thead>
+          <thead><tr><th class="wrap">Group</th><th>VLAN</th><th>Members</th><th class="wrap">Member IPs</th></tr></thead>
           <tbody id="groups"></tbody>
         </table>
       </div>
@@ -238,6 +244,33 @@
           <tbody id="goodbyes"></tbody>
         </table>
       </div>
+    </div>
+  </details>
+
+  <details id="sec-sonos">
+    <summary>Sonos<span class="badge" id="cnt-sonos" style="display:none"></span></summary>
+    <div class="card">
+      <p class="muted">Passive discovery in the last hour. Missing traffic is not proof of a blocked path.</p>
+      <div id="sonos"><span class="muted">loading…</span></div>
+    </div>
+  </details>
+
+  <details id="sec-map">
+    <summary>mDNS Map · Propagation Matrix<span class="badge" id="cnt-map" style="display:none"></span></summary>
+    <div class="card">
+      <div class="svc-controls">
+        <input type="search" id="map-search" aria-label="Search services" placeholder="Search instance, host, address or device name">
+        <select id="map-type" aria-label="Service type"><option value="">All service types</option></select>
+        <label class="toggle"><input type="checkbox" id="map-hide" checked> Hide stale/departed</label>
+      </div>
+      <div class="svc-controls" aria-label="Legend">
+        <span class="pill ok">Observed · active</span><span class="pill medium">Observed · stale</span>
+        <span class="pill gone">Observed · departed</span><span class="pill info">Not observed</span>
+        <span class="pill dim">No sensor coverage</span>
+      </div>
+      <p class="muted" id="map-summary">Passive observations; not a reachability test.</p>
+      <div id="map-detail" aria-live="polite"></div>
+      <div id="map-table"><span class="muted">Loading…</span></div>
     </div>
   </details>
 
@@ -638,17 +671,52 @@ async function refreshFast() {
   }
 }
 
+function renderSonos(data) {
+  const channelLabels = {mdns: '_sonos._tcp', ssdp_1900: 'SSDP 1900', sonos_6969: 'UDP 6969'};
+  setCount('cnt-sonos', data.households.reduce((n, h) => n + h.speakers.length, 0));
+  $('sonos').innerHTML = data.households.map(h => `
+    <h2 class="wrap">${h.household_id ? 'Household: ' + esc(h.household_id) : 'Household unknown'}</h2>
+    <table>
+      <thead><tr><th>Speaker</th><th>Addresses</th><th>Discovery by VLAN</th></tr></thead>
+      <tbody>${h.speakers.map(s => {
+        const generation = s.generation
+          ? ` <span class="pill info" title="Generation hint from passive TXT data">${esc(s.generation)}</span>`
+          : '';
+        const split = s.cross_vlan_discovery_split
+          ? `<br><span class="pill medium">Cross-VLAN discovery split</span>
+             <span class="muted">${[
+               s.mdns_only_vlans.length ? 'mDNS only: VLAN ' + s.mdns_only_vlans.join(', ') : '',
+               s.ssdp_only_vlans.length ? 'SSDP only: VLAN ' + s.ssdp_only_vlans.join(', ') : '',
+             ].filter(Boolean).map(esc).join(' · ')}</span>`
+          : '';
+        const addresses = s.ips.map(ip => hostLink(ip, esc(ip)));
+        if (s.mac) addresses.push(macLink(s.mac, esc(s.mac)));
+        const client = [s.client?.name, s.client?.ap].filter(Boolean).map(esc).join(' @ ');
+        return `<tr>
+          <td class="wrap">${esc(s.room || s.instance || s.client?.name || s.uuid || 'Unknown speaker')}${generation}
+            <br><span class="muted mono">${esc(s.uuid || s.instance || '')}</span>${client ? '<br>' + client : ''}</td>
+          <td class="mono wrap">${addresses.join('<br>') || '–'}</td>
+          <td class="wrap">${s.discovery.map(d =>
+            `VLAN ${esc(d.vlan)}: ${d.channels.map(c => esc(channelLabels[c] || c)).join(' · ')}`
+          ).join('<br>') || 'No discovery traffic in window'}${split}</td>
+        </tr>`;
+      }).join('')}</tbody>
+    </table>`).join('') || '<span class="muted">no Sonos speakers observed</span>';
+}
+
 /* ---------- slow refresh: aggregates + catalogs (every 15s) ---------- */
 let slowBusy = false;
 async function refreshSlow() {
   if (slowBusy) return;
   slowBusy = true;
   try {
-    const [tk, qu, mb, ig, sd, up, gb, sv, uf, rf] = await Promise.all([
+    const [tk, qu, mb, ig, sd, up, gb, sv, uf, rf, so] = await Promise.all([
       j('/api/talkers?minutes=60'), j('/api/questions?minutes=30'), j('/api/memberships'),
       j('/api/igmp?minutes=60'), j('/api/ssdp?minutes=60'), j('/api/upnp'),
       j('/api/goodbyes?minutes=120'), j('/api/services'), j('/api/unifi'), j('/api/reflectors'),
+      $('sec-sonos').open ? j('/api/sonos') : null,
     ]);
+    if (so) renderSonos(so);
     renderUnifi(uf);
     setCount('cnt-talkers', tk.talkers.length);
     $('talkers').innerHTML = tk.talkers.map(t => `<tr>
@@ -663,9 +731,9 @@ async function refreshSlow() {
       || '<tr><td colspan="5" class="muted">no queries yet</td></tr>';
     setCount('cnt-multicast', mb.groups.length);
     $('groups').innerHTML = mb.groups.map(g => `<tr>
-      <td class="mono wrap">${esc(g.group)}</td><td>${g.members}</td>
+      <td class="mono wrap">${esc(g.group)}</td><td>${esc(g.vlan)}</td><td>${g.members}</td>
       <td class="wrap mono muted">${(g.members_named || g.member_ips).map(m => typeof m === 'object' ? hostLink(m.ip, nm(m, m.ip)) : hostLink(m, esc(m))).join(', ')}</td></tr>`).join('')
-      || '<tr><td colspan="3" class="muted">no membership seen yet</td></tr>';
+      || '<tr><td colspan="4" class="muted">no membership seen yet</td></tr>';
     $('igmp').innerHTML = ig.events.slice(0, 25).map(e => `<tr>
       <td class="muted">${new Date(e.ts*1000).toLocaleTimeString()}</td>
       <td class="mono">${hostLink(e.src_ip, esc(e.src_ip))}</td>
@@ -678,7 +746,7 @@ async function refreshSlow() {
     setCount('cnt-discovery', up.devices.length);
     $('upnp').innerHTML = up.devices.map(d => `<tr class="${d.bye ? 'gone' : ''}">
       <td class="wrap mono">${d.client ? nm(d.client, d.usn) : esc(d.usn)}${d.bye ? ' <span class="pill gone">byebye</span>' : ''}<br><span class="muted mono">${hostLink(d.src_ip, esc(d.src_ip))} · ${esc(d.server || '')}</span></td>
-      <td class="wrap mono muted">${d.sts.map(esc).join('<br>')}</td>
+      <td class="wrap mono muted">${d.sts.map(esc).join('<br>')}${d.household_id ? '<br>Household: ' + esc(d.household_id) : ''}</td>
       <td class="wrap mono muted">${d.location ? (safeUrl(d.location) ? `<a href="${esc(safeUrl(d.location))}" style="color:var(--accent)">${esc(d.location)}</a>` : `<span class="muted" title="non-http(s) LOCATION — link disabled">${esc(d.location)}</span>`) : ''}</td>
       <td class="muted">${ago(d.last_seen)}</td></tr>`).join('')
       || '<tr><td colspan="4" class="muted">no UPnP devices seen yet</td></tr>';
@@ -686,7 +754,7 @@ async function refreshSlow() {
       <td class="muted">${new Date(e.ts*1000).toLocaleTimeString()}</td>
       <td class="wrap mono">${hostLink(e.src_ip, nm(e.client, e.src_ip))}</td>
       <td><span class="pill ${e.method === 'm_search' ? 'ok' : (e.nts === 'ssdp:byebye' ? 'leave' : '')}">${esc(e.method)}</span></td>
-      <td class="wrap mono muted">${esc(e.st || '')}</td>
+      <td class="wrap mono muted">${esc(e.st || '')}${e.discovery_port === 6969 ? '<br>UDP 6969' : ''}${e.household_id ? '<br>Household: ' + esc(e.household_id) : ''}</td>
       <td class="muted mono">${esc(e.nts || '')}</td></tr>`).join('')
       || '<tr><td colspan="5" class="muted">no SSDP traffic seen yet</td></tr>';
     $('goodbyes').innerHTML = gb.goodbyes.map(g => `<tr>
@@ -710,12 +778,98 @@ async function refreshSlow() {
   }
 }
 
+const mapStates = {
+  active: ['ok', 'Active'], stale: ['medium', 'Stale'], departed: ['gone', 'Departed'],
+  not_observed: ['info', 'Not observed'], no_sensor_coverage: ['dim', 'No sensor coverage'],
+};
+let mapData = null;
+let mapSelection = null;
+let mapRequest = 0;
+
+function renderMap(data) {
+  mapData = data;
+  const summary = data.summary;
+  const type = $('map-type');
+  const selectedType = type.value;
+  type.innerHTML = '<option value="">All service types</option>' +
+    [...new Set([...data.service_types, selectedType].filter(Boolean))].sort().map(t =>
+      `<option value="${esc(t)}">${esc(t)}</option>`).join('');
+  type.value = selectedType;
+  setCount('cnt-map', summary.total_services);
+  $('map-summary').textContent = `Last ${data.window_minutes} min · ${summary.total_services} services · ${summary.covered_vlans} covered / ${summary.uncovered_vlans} uncovered VLANs · ${summary.multi_vlan_services} multi-VLAN / ${summary.single_vlan_services} single-VLAN. Passive observations; not a reachability test.`;
+  $('map-table').innerHTML = !data.columns.length ? '<span class="muted">No observation points yet</span>' :
+    `<table><thead><tr><th>Service</th>${data.columns.map(c => `<th title="${esc(c.sensor_ids.join(', '))}">
+       ${esc(c.label)}${c.vlan !== null && c.label !== 'VLAN ' + c.vlan ? ` · VLAN ${esc(c.vlan)}` : ''}</th>`).join('')}</tr></thead>
+     <tbody>${data.services.map((s, index) => `<tr><td><button type="button" class="hostlink" data-row="${index}">
+       ${esc(s.instance)}</button><br><span class="muted">${esc(s.type || 'Unknown type')}${s.client?.name ? ' · ' + esc(s.client.name) : ''}</span></td>
+       ${data.columns.map((c, column) => {
+         const cell = s.cells[c.id];
+         const [style, label] = mapStates[cell.status || cell.state];
+         return `<td><button type="button" class="pill ${style}" data-row="${index}" data-column="${column}"
+           aria-label="${esc(s.instance + ' · ' + c.label + ' · ' + label)}">${label}</button></td>`;
+       }).join('')}</tr>`).join('') ||
+         `<tr><td colspan="${data.columns.length + 1}" class="muted">No services match the current filters</td></tr>`}</tbody></table>`;
+  renderMapDetail();
+}
+
+function renderMapDetail() {
+  const service = mapData?.services.find(s => s.instance === mapSelection?.instance);
+  const column = mapData?.columns.find(c => c.id === mapSelection?.column);
+  const cell = column && service?.cells[column.id];
+  if (!service) { $('map-detail').textContent = ''; return; }
+  const addresses = cell ? cell.addresses || [] : service.primary_ip ? [service.primary_ip] : [];
+  const status = cell ? mapStates[cell.status || cell.state][1] : '';
+  $('map-detail').innerHTML = `<strong>${esc(service.instance)}</strong>${cell ? ' · ' + esc(column.label) + ' · ' + status : ''}
+    ${service.host ? ' · ' + esc(service.host) : ''}
+    ${addresses.map(ip => hostLink(ip, esc(ip))).join(' · ')}
+    ${cell?.last_seen ? ' · seen ' + ago(cell.last_seen) : ''}
+    ${cell?.ttl != null ? ' · TTL ' + esc(cell.ttl) + 's' : ''}
+    ${cell?.sensor_ids?.length ? ' · sensors: ' + esc(cell.sensor_ids.join(', ')) : ''}`;
+}
+
+$('map-table').addEventListener('click', event => {
+  const button = event.target.closest('button[data-row]');
+  if (!button || !mapData) return;
+  const service = mapData.services[Number(button.dataset.row)];
+  const column = mapData.columns[Number(button.dataset.column)];
+  if (!column && service.primary_ip) { openHost(service.primary_ip); return; }
+  mapSelection = {instance: service.instance, column: column?.id};
+  renderMapDetail();
+});
+
+async function refreshMap() {
+  if (!$('sec-map').open || document.hidden) return;
+  const request = ++mapRequest;
+  const params = new URLSearchParams({
+    search: $('map-search').value, service_type: $('map-type').value,
+    include_stale: String(!$('map-hide').checked),
+  });
+  try {
+    const data = await j('/api/map/matrix?' + params);
+    if (request === mapRequest && $('sec-map').open) renderMap(data);
+  } catch (error) {
+    if (request !== mapRequest || !$('sec-map').open) return;
+    onFetchError(error);
+    $('map-summary').textContent = 'Could not refresh the propagation matrix.';
+  }
+}
+
+let mapSearchTimer;
+$('map-search').addEventListener('input', () => {
+  clearTimeout(mapSearchTimer);
+  mapSearchTimer = setTimeout(refreshMap, 250);
+});
+$('map-type').addEventListener('change', refreshMap);
+$('map-hide').addEventListener('change', refreshMap);
+
 /* ---------- collapsible sections, state persisted (U1) ---------- */
-for (const id of ['sec-talkers', 'sec-questions', 'sec-multicast', 'sec-discovery', 'sec-activity']) {
+for (const id of ['sec-talkers', 'sec-questions', 'sec-multicast', 'sec-discovery', 'sec-sonos', 'sec-map', 'sec-activity']) {
   const el = $(id);
   try { if (localStorage.getItem('mdns.sec.' + id) === '1') el.open = true; } catch (e) { /* storage unavailable */ }
   el.addEventListener('toggle', () => {
     try { localStorage.setItem('mdns.sec.' + id, el.open ? '1' : '0'); } catch (e) { /* storage unavailable */ }
+    if (id === 'sec-sonos' && el.open && !document.hidden) refreshSlow();
+    if (id === 'sec-map' && el.open) refreshMap();
   });
 }
 
@@ -726,7 +880,7 @@ function tick() {
   if (document.hidden) return;
   const now = Date.now();
   if (now - lastFast >= FAST_MS) { lastFast = now; refreshFast(); }
-  if (now - lastSlow >= SLOW_MS) { lastSlow = now; refreshSlow(); }
+  if (now - lastSlow >= SLOW_MS) { lastSlow = now; refreshSlow(); refreshMap(); }
 }
 setInterval(tick, 1000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) tick(); });

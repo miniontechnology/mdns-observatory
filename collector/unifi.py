@@ -63,7 +63,7 @@ _tls_warned = False
 log = logging.getLogger("mdns.unifi")
 
 _cache = {"by_mac": {}, "by_ip": {}, "updated": 0.0, "count": 0, "error": None,
-          "site": None, "opener": None, "mode": None}
+          "site": None, "opener": None, "mode": None, "networks": []}
 _lock = threading.Lock()
 
 
@@ -155,6 +155,29 @@ def _login_opener():
     return opener
 
 
+def _fetch_networks(url, vlan_key, opener=None, paginated=False):
+    offset = 0
+    networks = []
+    try:
+        while True:
+            page_url = f"{url}?offset={offset}&limit=100" if paginated else url
+            page = _get(page_url, opener=opener)
+            rows = page.get("data", [])
+            for row in rows:
+                vlan = row.get(vlan_key)
+                if (vlan is None and not paginated and row.get("purpose") == "corporate"
+                        and row.get("vlan_enabled") is False):
+                    vlan = 1
+                if row.get("enabled") is not False and str(vlan).isdigit() and 1 <= int(vlan) <= 4094:
+                    networks.append({"vlan": int(vlan), "name": row.get("name")})
+            offset += len(rows)
+            if not paginated or not rows or offset >= page.get("totalCount", offset):
+                return networks
+    except Exception as e:
+        log.debug("UniFi network inventory unavailable: %s", e)
+        return None
+
+
 def _fetch_integration():
     """Official Integration API — the surface integrations-page keys are for."""
     sites = _get(f"{UNIFI_HOST}/proxy/network/integration/v1/sites").get("data", [])
@@ -167,7 +190,8 @@ def _fetch_integration():
             break
     site = site or sites[0]
     _cache["site"] = site.get("id") or site.get("name")
-    data = _get(f"{UNIFI_HOST}/proxy/network/integration/v1/sites/{_cache['site']}/clients")
+    site_url = f"{UNIFI_HOST}/proxy/network/integration/v1/sites/{_cache['site']}"
+    data = _get(f"{site_url}/clients")
     out = []
     for cl in data.get("data", []):
         out.append({
@@ -179,7 +203,7 @@ def _fetch_integration():
             "ip": cl.get("ipAddress") or cl.get("ip"),
             "mac": cl.get("macAddress") or cl.get("mac"),
         })
-    return out
+    return out, _fetch_networks(f"{site_url}/networks", "vlanId", paginated=True)
 
 
 def _fetch_classic(opener=None):
@@ -189,7 +213,7 @@ def _fetch_classic(opener=None):
         url = f"{UNIFI_HOST}{base}/api/s/{site}/stat/sta"
         try:
             data = _get(url, opener=opener)
-            return [{
+            clients = [{
                 "name": cl.get("name") or cl.get("hostname") or "",
                 "ap": cl.get("ap_name") or cl.get("last_uplink_name") or cl.get("uplink_name"),
                 "network": cl.get("network"),
@@ -198,6 +222,9 @@ def _fetch_classic(opener=None):
                 "ip": cl.get("ip"),
                 "mac": (cl.get("mac") or "").lower(),
             } for cl in data.get("data", [])]
+            networks = _fetch_networks(f"{UNIFI_HOST}{base}/api/s/{site}/rest/networkconf",
+                                       "vlan", opener=opener)
+            return clients, networks
         except Exception:
             continue
     raise RuntimeError("stat/sta unreachable")
@@ -226,7 +253,7 @@ def _fetch_clients():
 def _poll():
     while True:
         try:
-            clients = _fetch_clients()
+            clients, networks = _fetch_clients()
             by_mac, by_ip = {}, {}
             for rec in clients:
                 m = (rec.pop("mac", None) or "").lower()
@@ -239,6 +266,8 @@ def _poll():
                     {"by_mac": by_mac, "by_ip": by_ip,
                      "updated": time.time(), "count": len(clients), "error": None}
                 )
+                if networks is not None:
+                    _cache["networks"] = networks
         except Exception as e:
             msg = str(e)
             if "CERTIFICATE_VERIFY_FAILED" in msg or "certificate verify failed" in msg.lower():
@@ -264,6 +293,11 @@ def lookup(mac=None, ip=None):
         if ip:
             return _cache["by_ip"].get(ip)
     return None
+
+
+def networks():
+    with _lock:
+        return [dict(network) for network in _cache["networks"]]
 
 
 def status() -> dict:
