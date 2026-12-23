@@ -777,20 +777,27 @@ def talkers(minutes: int = Query(60, le=1440)):
 
 def service_sightings(c, now, since=0):
     return c.execute("""
-        SELECT s.instance, s.type, s.host, s.port, s.txt, s.first_seen, s.last_seen,
+        WITH sightings AS (
+            SELECT *, srv_seen + COALESCE(srv_ttl, :default_ttl) AS srv_expires_at
+              FROM service_sightings WHERE last_seen >= :since
+        )
+        SELECT s.instance, s.type,
+               CASE WHEN s.srv_expires_at > :now THEN s.host END AS host,
+               CASE WHEN s.srv_expires_at > :now THEN s.port END AS port,
+               s.txt, s.first_seen, s.last_seen,
                s.sensor_id, s.vlan, (s.goodbye_at IS NOT NULL) AS gone,
                CASE WHEN s.ptr_seen IS NOT NULL THEN s.ptr_ttl
                     WHEN s.srv_seen IS NOT NULL THEN s.srv_ttl
                     ELSE s.txt_ttl END AS ttl,
                COALESCE(s.ptr_seen + COALESCE(s.ptr_ttl, :default_ttl),
-                        s.srv_seen + COALESCE(s.srv_ttl, :default_ttl),
+                        s.srv_expires_at,
                         s.txt_seen + COALESCE(s.txt_ttl, :default_ttl),
                         s.last_seen + :default_ttl) AS expires_at,
                (SELECT json_group_array(address) FROM host_sightings h
                 WHERE h.hostname = s.host AND h.sensor_id = s.sensor_id AND h.vlan = s.vlan
+                  AND s.srv_expires_at > :now
                   AND h.last_seen + COALESCE(h.ttl, :default_ttl) > :now) AS addresses
-          FROM service_sightings s
-         WHERE s.last_seen >= :since
+          FROM sightings s
          ORDER BY s.instance, s.last_seen DESC, s.sensor_id, s.vlan
     """, {"default_ttl": DEFAULT_RECORD_TTL, "now": now, "since": since})
 

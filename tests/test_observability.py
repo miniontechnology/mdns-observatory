@@ -128,6 +128,25 @@ def test_catalog_uses_base_type_for_subtype_ptrs(client, ptr_order):
     assert [row["instance"] for row in result["services"]] == [instance.rstrip(".")]
 
 
+def test_expired_srv_endpoint_does_not_outlive_active_ptr(client):
+    event = _announcement(10, time.time() - 30)
+    event["answers"][1]["ttl"] = 20
+    _ingest(client, [event])
+
+    service, = client.get("/api/services").json()["services"]
+    assert not service["stale"]
+    assert (service["host"], service["port"], service["addresses"]) == (None, None, [])
+    row, = client.get("/api/map/matrix").json()["services"]
+    assert row["cells"]["vlan:10"]["status"] == "active"
+    assert (row["host"], row["primary_ip"], row["cells"]["vlan:10"]["addresses"]) == (None, None, [])
+
+    _ingest(client, [_announcement(10, time.time())])
+    service, = client.get("/api/services").json()["services"]
+    assert (service["host"], service["port"], service["addresses"]) == (
+        _HOST.rstrip("."), 1400, ["192.0.2.50", "2001:db8::50"],
+    )
+
+
 def test_catalog_record_expiration_and_missing_ttl(client):
     now = time.time()
     _ingest(client, [_announcement(10, now - 130), _announcement(20, now - 130, ttl=None)])
