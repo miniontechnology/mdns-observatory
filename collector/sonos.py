@@ -163,9 +163,10 @@ def households(mdns_rows, ssdp_rows, lookup):
         for item in items:
             if item["channel"]:
                 vlans.setdefault(item["vlan"], set()).add(item["channel"])
-        mdns = {vlan for vlan, channels in vlans.items() if "mdns" in channels}
-        ssdp = {vlan for vlan, channels in vlans.items() if channels.intersection(_PORT_CHANNEL.values())}
-        split = bool(mdns and ssdp and len(vlans) > 1 and mdns != ssdp)
+        mdns = {vlan for vlan, channels in vlans.items() if vlan > 0 and "mdns" in channels}
+        ssdp = {vlan for vlan, channels in vlans.items()
+                if vlan > 0 and channels.intersection(_PORT_CHANNEL.values())}
+        split = bool(mdns and ssdp and mdns != ssdp)
         grouped.setdefault(household_id, []).append({
             "uuid": uuid, "room": latest("room"), "instance": latest("instance"),
             "ips": ips, "mac": mac, "client": client,

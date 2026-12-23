@@ -385,6 +385,21 @@ def test_sonos_merges_uuid_and_fallback_aliases_and_reports_split(client, monkey
     assert speaker["mdns_only_vlans"] == [20]
 
 
+def test_sonos_does_not_count_untagged_traffic_as_a_cross_vlan_split(client):
+    uuid = "RINCON_AABBCCDDEEFF01400"
+    mac = "aa:bb:cc:dd:ee:ff"
+    ip = "192.0.2.50"
+    _ingest(client, [_sonos_mdns(ip, mac, 10, _INSTANCE, [f"uuid={uuid}"])], sensor_id="tagged")
+    _ingest(client, [_sonos_ssdp(ip, mac, 0, 1900, uuid)], sensor_id="untagged")
+    household, = client.get("/api/sonos").json()["households"]
+    speaker, = household["speakers"]
+    assert speaker["discovery"] == [
+        {"vlan": 0, "channels": ["ssdp_1900"]}, {"vlan": 10, "channels": ["mdns"]},
+    ]
+    assert not speaker["cross_vlan_discovery_split"]
+    assert speaker["mdns_only_vlans"] == speaker["ssdp_only_vlans"] == []
+
+
 def test_sonos_groups_households_and_keeps_unknown_generation(client):
     assert client.get("/api/sonos").json() == {"window_minutes": 60, "households": []}
     assert client.get("/api/sonos?minutes=0").status_code == 422
