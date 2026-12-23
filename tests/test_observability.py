@@ -113,6 +113,21 @@ def test_catalog_keeps_sightings_and_addresses_scoped(client):
     assert client.get("/api/summary").json()["services_24h"] == 1
 
 
+@pytest.mark.parametrize("ptr_order", [(0, 1), (1, 0), (1,)])
+def test_catalog_uses_base_type_for_subtype_ptrs(client, ptr_order):
+    base_type = "_airplay._tcp.local."
+    instance = f"Living Room.{base_type}"
+    records = [_rr(base_type, "PTR", instance), _rr("_tv._sub." + base_type, "PTR", instance)]
+    event = _mdns("192.0.2.50", "aa:bb:cc:dd:ee:ff", answers=[records[i] for i in ptr_order])
+    _ingest(client, [event])
+
+    service, = client.get("/api/services").json()["services"]
+    assert service["type"] == base_type.rstrip(".")
+    result = client.get("/api/map/matrix", params={"service_type": base_type}).json()
+    assert result["service_types"] == [base_type.rstrip(".")]
+    assert [row["instance"] for row in result["services"]] == [instance.rstrip(".")]
+
+
 def test_catalog_record_expiration_and_missing_ttl(client):
     now = time.time()
     _ingest(client, [_announcement(10, now - 130), _announcement(20, now - 130, ttl=None)])

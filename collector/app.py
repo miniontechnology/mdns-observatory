@@ -652,7 +652,8 @@ def update_services(c, ts, sensor_id, vlan, answers, src_ip, src_mac):
         ttl = a.get("ttl")
         if rtype == "PTR" and name.endswith(".local"):
             inst = rdata.rstrip(".")
-            record, fields = "ptr", {"type": name}
+            subtype = name.lower().find("._sub.")
+            record, fields = "ptr", {"type": name[subtype + len("._sub."):] if subtype != -1 else name}
         elif rtype == "SRV":
             inst = name
             target, _, port = rdata.partition(":")
