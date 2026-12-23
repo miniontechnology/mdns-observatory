@@ -802,6 +802,12 @@ def service_sightings(c, now, since=0):
     """, {"default_ttl": DEFAULT_RECORD_TTL, "now": now, "since": since})
 
 
+def primary_sighting_rank(sighting, now):
+    status = 2 if sighting["gone"] else 1 if sighting["expires_at"] <= now else 0
+    missing_endpoint = status == 0 and not (sighting["host"] or sighting["addresses"])
+    return status, missing_endpoint, -sighting["last_seen"]
+
+
 @app.get("/api/services")
 def services():
     now = time.time()
@@ -815,7 +821,7 @@ def services():
     for sightings in by_instance.values():
         # Keep a single compatibility row, but do not hide a service still
         # visible elsewhere because its most recent observation was a goodbye.
-        primary = min(sightings, key=lambda s: (s["gone"], s["stale"], -s["last_seen"]))
+        primary = min(sightings, key=lambda s: primary_sighting_rank(s, now))
         catalog.append({**primary, "first_seen": min(s["first_seen"] for s in sightings),
                         "sightings": sightings})
     return {"services": sorted(catalog, key=lambda s: (s["type"] or "", s["instance"]))}
@@ -889,7 +895,7 @@ def propagation_matrix(
         sightings = [s for values in by_point.values() for s in values]
         if not include_stale and not any(s["status"] == "active" for s in sightings):
             continue
-        primary = min(sightings, key=rank)
+        primary = min(sightings, key=lambda s: primary_sighting_rank(s, now))
         type_name = next((s["type"] for s in sorted(sightings, key=rank) if s["type"]), None)
         if type_name:
             types.add(type_name)

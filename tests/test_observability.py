@@ -147,6 +147,24 @@ def test_expired_srv_endpoint_does_not_outlive_active_ptr(client):
     )
 
 
+def test_primary_service_sighting_prefers_an_active_live_endpoint(client):
+    now = time.time()
+    expired_endpoint = _announcement(20, now - 30, "192.0.2.51")
+    expired_endpoint["answers"][1]["ttl"] = 20
+    stale_service = _announcement(30, now - 10, "192.0.2.52", ttl=5)
+    _ingest(client, [_announcement(10, now - 60), expired_endpoint, stale_service])
+
+    service, = client.get("/api/services").json()["services"]
+    assert (service["vlan"], service["host"], service["addresses"]) == (
+        10, _HOST.rstrip("."), ["192.0.2.50", "2001:db8::50"],
+    )
+    row, = client.get("/api/map/matrix").json()["services"]
+    assert (row["host"], row["primary_ip"]) == (_HOST.rstrip("."), "192.0.2.50")
+    assert row["cells"]["vlan:20"]["status"] == "active"
+    assert row["cells"]["vlan:20"]["addresses"] == []
+    assert row["cells"]["vlan:30"]["status"] == "stale"
+
+
 def test_catalog_record_expiration_and_missing_ttl(client):
     now = time.time()
     _ingest(client, [_announcement(10, now - 130), _announcement(20, now - 130, ttl=None)])
