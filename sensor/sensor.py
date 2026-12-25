@@ -100,6 +100,13 @@ def collector_tls_verify(url: str, token: str, ca_bundle: str = "") -> bool | st
             "SENSOR_TOKEN would be sent in cleartext; use https:// (e.g. behind a TLS "
             "reverse proxy, see README) or a loopback URL"
         )
+    if token and scheme == "http":
+        proxies = requests.utils.get_environ_proxies(url)
+        if proxies.get("http") or proxies.get("all"):
+            raise ValueError(
+                "an HTTP proxy from the environment would receive SENSOR_TOKEN in cleartext; "
+                "add the collector host to NO_PROXY or use https://"
+            )
     if not token and scheme == "http" and not loopback:
         log.warning("telemetry is sent unencrypted and collector ingest is unauthenticated")
 

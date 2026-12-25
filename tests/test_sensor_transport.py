@@ -9,6 +9,14 @@ os.environ.setdefault("INTERFACE", "eth0")
 import sensor  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def clear_proxy_environment(monkeypatch):
+    for name in (
+        "http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY", "no_proxy", "NO_PROXY",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
 @pytest.mark.parametrize("url", [
     "http://192.168.1.10:8053",
     "http://localhost.evil.com",
@@ -28,6 +36,26 @@ def test_token_rejects_non_loopback_http(url):
 ])
 def test_token_allows_loopback_http(url):
     assert sensor.collector_tls_verify(url, "secret") is True
+
+
+def test_token_rejects_loopback_http_with_environment_proxy(monkeypatch):
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.lan:3128")
+
+    with pytest.raises(ValueError, match="HTTP proxy.*SENSOR_TOKEN.*cleartext"):
+        sensor.collector_tls_verify("http://127.0.0.1:8053", "secret")
+
+
+def test_no_proxy_allows_loopback_token_with_environment_proxy(monkeypatch):
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.lan:3128")
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+
+    assert sensor.collector_tls_verify("http://127.0.0.1:8053", "secret") is True
+
+
+def test_https_proxy_is_allowed_with_token(monkeypatch):
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.lan:3128")
+
+    assert sensor.collector_tls_verify("https://collector.lan", "secret") is True
 
 
 def test_http_without_token_warns(caplog):
