@@ -9,7 +9,9 @@ import hmac
 import ipaddress
 import json
 import logging
+import math
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -35,9 +37,9 @@ MAX_INGEST_EVENTS = int(os.environ.get("MAX_INGEST_EVENTS", "5000"))
 MAX_EVENT_RECORDS = int(os.environ.get("MAX_EVENT_RECORDS", "1000"))
 TS_MAX_SKEW_SECONDS = float(os.environ.get("TS_MAX_SKEW_SECONDS", "300"))
 DEFAULT_RECORD_TTL = 4500
-# Optional shared secret: when set, sensors must send it as X-Sensor-Token.
-# Leave unset on a trusted LAN to skip auth entirely.
+# Required shared secret: sensors must send it as X-Sensor-Token.
 SENSOR_TOKEN = os.environ.get("SENSOR_TOKEN", "")
+_SRV_RDATA = re.compile(r"(.*):(\d{1,5})(?: \(pri=\d+,w=\d+\))?", re.S)
 # Dashboard/API reads fail closed unless DASHBOARD_TOKEN is set or
 # DASHBOARD_AUTH=off explicitly opts out; the static dashboard stays open.
 DASHBOARD_TOKEN = os.environ.get("DASHBOARD_TOKEN", "")
@@ -62,6 +64,23 @@ def _secret_eq(a: str, b: str) -> bool:
     return hmac.compare_digest(
         a.encode("utf-8", "surrogatepass"), b.encode("utf-8", "surrogatepass")
     )
+
+
+def _sensor_ingest_guard(request: Request):
+    if not SENSOR_TOKEN:
+        return JSONResponse(
+            {"ok": False, "error": "SENSOR_TOKEN not configured on collector"},
+            status_code=503,
+        )
+    if not _secret_eq(request.headers.get("x-sensor-token", ""), SENSOR_TOKEN):
+        return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
+    media_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
+    if media_type != "application/json":
+        return JSONResponse(
+            {"ok": False, "error": "Content-Type must be application/json"},
+            status_code=415,
+        )
+    return None
 
 
 def _sensor_stats(body: dict) -> Optional[dict]:
@@ -439,6 +458,8 @@ def _housekeeping_loop():
 @app.on_event("startup")
 def startup():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    if not SENSOR_TOKEN:
+        log.warning("SENSOR_TOKEN is not configured; sensor ingest will be unavailable")
     init_db()
     housekeeping()  # sweep leftovers from previous runs before serving traffic
     threading.Thread(target=_housekeeping_loop, name="housekeeping", daemon=True).start()
@@ -450,9 +471,31 @@ def _clamp_ts(value, now: float) -> float:
     able to create future-dated rows that retention could never age out."""
     try:
         ts = float(value)
-    except (TypeError, ValueError):
+    except (OverflowError, TypeError, ValueError):
+        return now
+    if not math.isfinite(ts):
         return now
     return min(ts, now + TS_MAX_SKEW_SECONDS)
+
+
+def _coerce_int(value, lo: int, hi: int) -> Optional[int]:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError
+    if isinstance(value, int):
+        result = value
+    elif isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            raise ValueError
+        result = int(value)
+    elif isinstance(value, str) and re.fullmatch(r"[0-9]+", value):
+        result = int(value)
+    else:
+        raise ValueError
+    if not lo <= result <= hi:
+        raise ValueError
+    return result
 
 
 def _validate_event(ev: dict) -> tuple[bool, str]:
@@ -492,6 +535,26 @@ def _validate_event(ev: dict) -> tuple[bool, str]:
         for g in groups:
             if not isinstance(g, dict) or "group" not in g:
                 return False, "malformed igmp group: missing group address"
+    for field, lo, hi in (
+        ("vlan", 0, 4095),
+        ("ip_ttl", 0, 255),
+        ("size", 0, 1_000_000),
+        ("sport", 0, 65535),
+        ("dport", 0, 65535),
+    ):
+        value = ev.get(field)
+        if field == "vlan" and value is None:
+            value = 0
+        try:
+            ev[field] = _coerce_int(value, lo, hi)
+        except (OverflowError, TypeError, ValueError):
+            return False, f"{field} must be an integer in range"
+    if kind == "mdns":
+        for answer in ev.get("answers", []):
+            try:
+                answer["ttl"] = _coerce_int(answer.get("ttl"), 0, 2**32 - 1)
+            except (OverflowError, TypeError, ValueError):
+                return False, "ttl must be an integer in range"
     return True, ""
 
 
@@ -589,10 +652,9 @@ def _store_event(c, ev: dict, sensor_id: str, interface: str, now: float):
 
 @app.post("/api/events")
 async def ingest(request: Request):
-    if SENSOR_TOKEN and not _secret_eq(
-        request.headers.get("x-sensor-token", ""), SENSOR_TOKEN
-    ):
-        return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
+    guard_response = _sensor_ingest_guard(request)
+    if guard_response is not None:
+        return guard_response
     body, error = await _read_json_body(request)
     if error:
         return error
@@ -708,10 +770,9 @@ async def _read_json_body(request: Request):
 @app.post("/api/heartbeat")
 async def heartbeat(request: Request):
     """Sensor liveness ping — recorded even when no events were captured."""
-    if SENSOR_TOKEN and not _secret_eq(
-        request.headers.get("x-sensor-token", ""), SENSOR_TOKEN
-    ):
-        return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
+    guard_response = _sensor_ingest_guard(request)
+    if guard_response is not None:
+        return guard_response
     body, error = await _read_json_body(request)
     if error:
         return error
@@ -790,8 +851,12 @@ def update_services(c, ts, sensor_id, vlan, answers, src_ip, src_mac):
             record, fields = "ptr", {"type": base_service_type(name)}
         elif rtype == "SRV":
             inst = name
-            target, _, port = rdata.partition(":")
-            record, fields = "srv", {"host": target.rstrip("."), "port": port.split(" ")[0]}
+            match = _SRV_RDATA.fullmatch(rdata)
+            if match and int(match.group(2)) <= 65535:
+                host, port = match.group(1).rstrip("."), int(match.group(2))
+            else:
+                host, port = rdata.rstrip("."), None
+            record, fields = "srv", {"host": host, "port": port}
         elif rtype == "TXT":
             inst = name
             entries = a.get("txt_entries")

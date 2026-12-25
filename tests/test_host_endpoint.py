@@ -24,14 +24,15 @@ _ENV_KEYS = (
 
 @pytest.fixture()
 def client(tmp_path):
-    """A fresh app bound to a throwaway DB (open ingest + dashboard, no UniFi).
+    """A fresh app bound to a throwaway DB (token-authenticated ingest, no UniFi).
 
     DB_PATH must be set before `app` is imported (it is read at import time),
     so the module is imported fresh per test and restored afterwards.
     """
     saved = {k: os.environ.get(k) for k in _ENV_KEYS}
     os.environ["DB_PATH"] = str(tmp_path / "test.db")
-    for k in ("SENSOR_TOKEN", "DASHBOARD_TOKEN", "UNIFI_HOST"):
+    os.environ["SENSOR_TOKEN"] = "test-token"
+    for k in ("DASHBOARD_TOKEN", "UNIFI_HOST"):
         os.environ.pop(k, None)
     os.environ["DASHBOARD_AUTH"] = "off"
     os.environ["ALLOWED_HOSTS"] = "testserver"
@@ -54,7 +55,8 @@ def client(tmp_path):
 
 def _ingest(client, events):
     r = client.post("/api/events", json={
-        "sensor_id": "test-sensor", "interface": "eth0", "events": events})
+        "sensor_id": "test-sensor", "interface": "eth0", "events": events},
+        headers={"X-Sensor-Token": "test-token"})
     assert r.status_code == 200, r.text
     return r.json()
 

@@ -28,12 +28,16 @@ _ENV_KEYS = (
 )
 
 
+_SENSOR_HEADERS = {"X-Sensor-Token": "test-token", "Content-Type": "application/json"}
+
+
 @pytest.fixture()
 def client(tmp_path):
-    """Fresh app on a throwaway DB with auth disabled (open ingest + dashboard)."""
+    """Fresh app on a throwaway DB with token-authenticated ingest."""
     saved = {k: os.environ.get(k) for k in _ENV_KEYS}
     os.environ["DB_PATH"] = str(tmp_path / "test.db")
-    for k in ("SENSOR_TOKEN", "DASHBOARD_TOKEN", "UNIFI_HOST"):
+    os.environ["SENSOR_TOKEN"] = "test-token"
+    for k in ("DASHBOARD_TOKEN", "UNIFI_HOST"):
         os.environ.pop(k, None)
     os.environ["DASHBOARD_AUTH"] = "off"
     os.environ["ALLOWED_HOSTS"] = "testserver"
@@ -57,7 +61,7 @@ def _ingest(client, events, sensor_id="test-sensor", interface="eth0", stats=Non
     body = {"sensor_id": sensor_id, "interface": interface, "events": events}
     if stats is not None:
         body["stats"] = stats
-    r = client.post("/api/events", json=body)
+    r = client.post("/api/events", json=body, headers={"X-Sensor-Token": "test-token"})
     assert r.status_code == 200, r.text
     return r.json()
 
@@ -299,7 +303,8 @@ def test_map_matrix_distinguishes_observed_not_observed_and_no_coverage(client, 
     _ingest(client, [_announcement(10, now, "192.0.2.51")], sensor_id="mirror")
     question = _mdns("192.0.2.3", "aa:bb:cc:dd:ee:01", vlan=20, is_response=0)
     _ingest(client, [question], sensor_id="west")
-    client.post("/api/heartbeat", json={"sensor_id": "idle", "interface": "eth0"})
+    client.post("/api/heartbeat", json={"sensor_id": "idle", "interface": "eth0"},
+                headers={"X-Sensor-Token": "test-token"})
 
     result = client.get("/api/map/matrix").json()
     columns = {c["id"]: c for c in result["columns"]}
@@ -493,13 +498,15 @@ def test_sensor_stats_absent_does_not_clobber(client):
 
 def test_sensor_stats_via_heartbeat(client):
     """An idle sensor reports counters on the heartbeat, not just on ingest."""
-    client.post("/api/heartbeat", json={"sensor_id": "idle", "interface": "eth0"})
+    client.post("/api/heartbeat", json={"sensor_id": "idle", "interface": "eth0"},
+                headers={"X-Sensor-Token": "test-token"})
     st = client.get("/api/status").json()
     sensor = next(s for s in st["sensors"] if s["sensor_id"] == "idle")
     assert sensor["stats_ts"] is None  # liveness only, no stats yet
 
     client.post("/api/heartbeat", json={"sensor_id": "idle", "interface": "eth0",
-                                        "stats": {"dropped": 0, "parse_errors": 2, "sent": 7}})
+                                        "stats": {"dropped": 0, "parse_errors": 2, "sent": 7}},
+                headers={"X-Sensor-Token": "test-token"})
     st = client.get("/api/status").json()
     sensor = next(s for s in st["sensors"] if s["sensor_id"] == "idle")
     assert sensor["sent"] == 7
@@ -555,7 +562,7 @@ def test_ingest_rejects_oversized_chunked_body(client, monkeypatch):
         return await original_reader(request)
 
     monkeypatch.setattr(app_mod, "_read_json_body", record_content_length)
-    response = client.post("/api/events", content=_oversized_body_chunks())
+    response = client.post("/api/events", content=_oversized_body_chunks(), headers=_SENSOR_HEADERS)
 
     assert response.status_code == 413
     assert response.json()["error"] == "payload too large"
@@ -567,7 +574,7 @@ def test_ingest_rejects_oversized_chunked_body(client, monkeypatch):
 def test_heartbeat_rejects_oversized_chunked_body(client, monkeypatch):
     monkeypatch.setattr(sys.modules["app"], "MAX_INGEST_BYTES", 1024)
 
-    response = client.post("/api/heartbeat", content=_oversized_body_chunks())
+    response = client.post("/api/heartbeat", content=_oversized_body_chunks(), headers=_SENSOR_HEADERS)
 
     assert response.status_code == 413
     assert response.json()["error"] == "payload too large"
@@ -576,7 +583,8 @@ def test_heartbeat_rejects_oversized_chunked_body(client, monkeypatch):
 
 def test_ingest_rejects_invalid_content_length(client):
     response = client.post(
-        "/api/events", content=b"{}", headers={"content-length": "not-a-number"}
+        "/api/events", content=b"{}",
+        headers={**_SENSOR_HEADERS, "content-length": "not-a-number"},
     )
 
     assert response.status_code == 400
@@ -585,7 +593,7 @@ def test_ingest_rejects_invalid_content_length(client):
 
 
 def test_ingest_rejects_deeply_nested_json(client):
-    response = client.post("/api/events", content=b"[" * 100000)
+    response = client.post("/api/events", content=b"[" * 100000, headers=_SENSOR_HEADERS)
 
     assert response.status_code == 400
     assert response.json()["error"] == "invalid JSON body"
@@ -604,6 +612,7 @@ def test_event_record_count_is_capped_before_inserting_answers(client, monkeypat
         json={"sensor_id": "test", "events": [
             _mdns("192.0.2.50", "aa:bb:cc:dd:ee:ff", is_response=0, answers=answers)
         ]},
+        headers=_SENSOR_HEADERS,
     )
     assert accepted.json()["accepted"] == 1
     assert _row_count("answers") == 5
@@ -614,6 +623,7 @@ def test_event_record_count_is_capped_before_inserting_answers(client, monkeypat
             _mdns("192.0.2.50", "aa:bb:cc:dd:ee:ff", is_response=0,
                   answers=answers + [answers[0]])
         ]},
+        headers=_SENSOR_HEADERS,
     )
     assert rejected.json()["accepted"] == 0
     assert rejected.json()["rejected"] == 1
@@ -631,7 +641,8 @@ def test_event_record_count_is_capped_before_inserting_answers(client, monkeypat
 )
 def test_event_record_fields_must_be_lists(client, event):
     response = client.post(
-        "/api/events", json={"sensor_id": "test", "events": [event]}
+        "/api/events", json={"sensor_id": "test", "events": [event]},
+        headers=_SENSOR_HEADERS,
     )
 
     assert response.json()["accepted"] == 0
@@ -641,7 +652,7 @@ def test_event_record_fields_must_be_lists(client, event):
 
 
 def test_heartbeat_rejects_non_object_json(client):
-    response = client.post("/api/heartbeat", json=[])
+    response = client.post("/api/heartbeat", json=[], headers=_SENSOR_HEADERS)
 
     assert response.status_code == 400
     assert response.json()["error"] == "expected a JSON object"
@@ -653,7 +664,8 @@ def test_ingest_clamps_future_event_timestamp(client):
     event = _mdns("192.0.2.50", "aa:bb:cc:dd:ee:ff")
     event["ts"] = 9999999999
     response = client.post(
-        "/api/events", json={"sensor_id": "test", "events": [event]}
+        "/api/events", json={"sensor_id": "test", "events": [event]},
+        headers=_SENSOR_HEADERS,
     )
 
     assert response.json()["accepted"] == 1

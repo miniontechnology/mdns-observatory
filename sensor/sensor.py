@@ -9,8 +9,7 @@ Environment:
     COLLECTOR_CA_BUNDLE  CA bundle path for collector TLS (optional)
     INTERFACE       interface to sniff, e.g. eth0    (required)
     SENSOR_ID       label for this sensor            (default: hostname)
-    SENSOR_TOKEN    shared secret; sent as X-Sensor-Token when the
-                    collector has SENSOR_TOKEN set     (optional)
+    SENSOR_TOKEN    required shared secret; sent as X-Sensor-Token
     BATCH_SECONDS   flush interval                   (default: 2)
     BATCH_MAX       max events per flush             (default: 500)
     QUEUE_MAX       max events buffered; oldest dropped when the
@@ -497,6 +496,8 @@ def drain_final(timeout_s: float = 15.0):
 def main():
     global _running
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    if not SENSOR_TOKEN:
+        log.error("SENSOR_TOKEN is not configured; the collector will reject batches")
     global _VERIFY
     try:
         _VERIFY = collector_tls_verify(
