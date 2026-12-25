@@ -5,7 +5,8 @@
 #   3. Create .env with DASHBOARD_TOKEN=<long random value>
 #      (e.g. openssl rand -hex 32)
 #   4. docker compose up -d
-#   5. Dashboard: http://<synology-ip>:8053/?token=<value>
+#   5. Dashboard: http://<synology-ip>:8053 — paste the token into the prompt
+#      (avoid ?token= URLs: the request line, token included, lands in access logs)
 #
 # To build from source instead (dev): uncomment the build: lines below and run
 #   docker compose up -d --build
@@ -25,7 +26,7 @@ services:
       CHATTY_PPS: "5"          # src sustaining >5 pps over a minute is flagged
       RETENTION_HOURS: "72"    # auto-housekeeping: events older than this are purged
       # SENSOR_TOKEN: ""       # optional shared secret; must match on sensors
-      DASHBOARD_TOKEN: "${DASHBOARD_TOKEN:-}"  # REQUIRED: /api/* reads are refused until set (put it in .env); open the dashboard once as http://<ip>:8053/?token=<value>
+      DASHBOARD_TOKEN: "${DASHBOARD_TOKEN:-}"  # REQUIRED: /api/* reads are refused until set (put it in .env); paste it into the dashboard prompt
       # DASHBOARD_AUTH: "off"   # explicit opt-out: open dashboard/API to anyone who can reach :8053 (not recommended)
       ALLOWED_HOSTS: "${ALLOWED_HOSTS:-localhost}"  # hostnames the dashboard is reached by (comma-separated, e.g. nas.lan,mdns.example.com); IP-address URLs always work
       # --- optional UniFi controller enrichment (see collector/unifi.py) ---

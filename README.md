@@ -99,7 +99,7 @@ pip install dnslib
 DASHBOARD_TOKEN=dev DB_PATH=/tmp/mdns.db python3 collector/app.py &
 INTERFACE=eth0 COLLECTOR_URL=http://127.0.0.1:8053 python3 sensor/sensor.py &
 python3 tools/simulator.py --rate 3 # synthetic Sonos/ATV/Josh traffic
-# open http://localhost:8053/?token=dev
+# open http://localhost:8053 and enter the token "dev" in the prompt
 ```
 
 For an intentionally unauthenticated local demo, use `DASHBOARD_AUTH=off`
