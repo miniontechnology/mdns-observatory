@@ -14,8 +14,11 @@ services:
     # build: ./collector
     container_name: mdns-collector
     restart: unless-stopped
+    # Set COLLECTOR_BIND_IP (shell or .env) to 127.0.0.1 for a same-host TLS
+    # proxy, or one LAN IP to avoid all interfaces; the local sensor needs
+    # 0.0.0.0 or 127.0.0.1.
     ports:
-      - "8053:8053"
+      - "${COLLECTOR_BIND_IP:-0.0.0.0}:8053:8053"
     volumes:
       - collector-data:/data
     environment:
@@ -57,10 +60,11 @@ services:
     tmpfs:
       - /tmp                  # Python may need /tmp for temp files
     environment:
-      COLLECTOR_URL: "http://127.0.0.1:8053"   # set to http://<synology-ip>:8053 if collector runs elsewhere
+      COLLECTOR_URL: "http://127.0.0.1:8053"   # remote sensors with SENSOR_TOKEN must use https://<proxy>/ (sensor refuses token over plain http to non-loopback)
       INTERFACE: "eth0"        # Synology primary LAN interface (ovs_eth0 on bond setups)
       SENSOR_ID: "synology"
       # SENSOR_TOKEN: ""
+      # COLLECTOR_CA_BUNDLE: ""  # CA to trust for the collector's TLS proxy
       # QUEUE_MAX: "10000"         # bounded event queue; oldest dropped when full
       # HEARTBEAT_SECONDS: "30"    # liveness ping to the collector
 
