@@ -88,9 +88,7 @@ Then: re-review the branch with a usability focus (live smoke test + browser wal
 
 ## Out of scope (noted, not changed)
 
-- CI action SHA pinning (maintainer call; S8).
 - Dashboard authentication beyond the optional token (LAN trust model is a documented design choice).
-- `:latest` image tag policy in compose (documented; SHA tags exist in CI).
 
 ## Remediation status — branch `fix/housekeeping-ui-security`
 
@@ -113,7 +111,7 @@ Commits (oldest → newest): `fb36bf7` review · `b07034c` dependency bumps ·
 | S5 | fixed | `2364533` opt-in `DASHBOARD_TOKEN` gates `/api/*`; `/healthz`, static, and the sensor ingest paths (`/api/events`, `/api/heartbeat`) are exempt so enabling it cannot break sensors (`fcc3f6f`). The dashboard reads the credential from the URL query into `sessionStorage` and forwards it as an `X-Dashboard-Token` header. Constant-time compare hardened to `_secret_eq` (UTF-8 bytes) in `fcc3f6f` — a non-ASCII credential now returns a clean 401 instead of a 500. |
 | S6 | fixed | `4772d67` sensor image non-root (uid 1000); compose `cap_drop: ALL` + `cap_add: NET_RAW` + `no-new-privileges`. |
 | S7 | fixed | `4772d67` compose healthcheck (`/healthz`), `cap_drop`, `no-new-privileges`; both compose files byte-identical. |
-| S8 | deferred | CI action SHA pinning left to maintainers (see Out of scope). |
+| S8 | fixed | Actions pinned to commit SHAs (Dependabot keeps them current); compose pins images to a commit-SHA tag via `IMAGE_TAG`. |
 | S9 | fixed | `2364533` ingest errors logged server-side; 500 responses no longer leak `str(e)`. |
 | S10 | fixed | `b07034c` `requests==2.34.2`, `fastapi==0.133.1`, `uvicorn==0.54.0`, `dnslib==0.9.26`. Full dep-resolved `pip-audit` clean — fastapi 0.133.1 resolves **starlette 1.9.0**, clearing the 8 starlette PYSECs from the original finding. The plan's `fastapi==0.168.3` target was superseded by `0.133.1`, the pin verified against the live app + test suite; both audit clean. |
 | R1–R4 | fixed | `070a6bd` bounded deque queue (drop-oldest + counter), requeue-on-failure (4xx drop / 5xx+network retry, capped backoff), per-packet parse guard, graceful `drain_final` on shutdown, 30s heartbeat. 10 new tests. |
