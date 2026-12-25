@@ -20,8 +20,8 @@ being ignored.
 End-to-end smoke test (sensor → collector → dashboard):
 
 ```
-# Create .env beside the compose file; both services use this shared token.
-printf 'SENSOR_TOKEN=%s\n' "$(openssl rand -hex 32)" > .env
+# Add a shared SENSOR_TOKEN to .env beside the compose file (keeps an existing one).
+grep -qs '^SENSOR_TOKEN=' .env || (umask 077; printf 'SENSOR_TOKEN=%s\n' "$(openssl rand -hex 32)" >> .env)
 docker compose up -d --build          # or the published images
 python3 tools/simulator.py --rate 5   # emits mDNS + IGMP traffic; needs sudo
 ```
