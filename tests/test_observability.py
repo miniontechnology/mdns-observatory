@@ -14,6 +14,7 @@ Covers three things the dashboard now relies on but that had no contract test:
 import importlib
 import json
 import os
+import sqlite3
 import sys
 import time
 
@@ -22,6 +23,9 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "collector"))
 
 _ENV_KEYS = ("DB_PATH", "SENSOR_TOKEN", "DASHBOARD_TOKEN", "UNIFI_HOST")
+
+
+_SENSOR_HEADERS = {"X-Sensor-Token": "test-token", "Content-Type": "application/json"}
 
 
 @pytest.fixture()
@@ -527,3 +531,139 @@ def test_pruned_fields_absent(client):
     assert "unifi" not in client.get("/api/status").json()
     assert "left" not in client.get("/api/memberships").json()
     assert "generated_at" not in client.get("/api/alerts").json()
+
+
+# --- bounded ingest bodies and event records -------------------------------
+
+def _row_count(table):
+    with sqlite3.connect(os.environ["DB_PATH"]) as conn:
+        return conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+
+
+def _oversized_body_chunks():
+    body = b'{"sensor_id":"test","events":[]}' + b" " * 1100
+    yield body[:700]
+    yield body[700:]
+
+
+def test_ingest_rejects_oversized_chunked_body(client, monkeypatch):
+    app_mod = sys.modules["app"]
+    monkeypatch.setattr(app_mod, "MAX_INGEST_BYTES", 1024)
+    original_reader = app_mod._read_json_body
+    content_lengths = []
+
+    async def record_content_length(request):
+        content_lengths.append(request.headers.get("content-length"))
+        return await original_reader(request)
+
+    monkeypatch.setattr(app_mod, "_read_json_body", record_content_length)
+    response = client.post("/api/events", content=_oversized_body_chunks(), headers=_SENSOR_HEADERS)
+
+    assert response.status_code == 413
+    assert response.json()["error"] == "payload too large"
+    assert content_lengths == [None]
+    assert _row_count("packets") == 0
+    assert _row_count("sensors") == 0
+
+
+def test_heartbeat_rejects_oversized_chunked_body(client, monkeypatch):
+    monkeypatch.setattr(sys.modules["app"], "MAX_INGEST_BYTES", 1024)
+
+    response = client.post("/api/heartbeat", content=_oversized_body_chunks(), headers=_SENSOR_HEADERS)
+
+    assert response.status_code == 413
+    assert response.json()["error"] == "payload too large"
+    assert _row_count("sensors") == 0
+
+
+def test_ingest_rejects_invalid_content_length(client):
+    response = client.post(
+        "/api/events", content=b"{}",
+        headers={**_SENSOR_HEADERS, "content-length": "not-a-number"},
+    )
+
+    assert response.status_code == 400
+    assert response.json()["error"] == "invalid content-length"
+    assert _row_count("sensors") == 0
+
+
+def test_ingest_rejects_deeply_nested_json(client):
+    response = client.post("/api/events", content=b"[" * 100000, headers=_SENSOR_HEADERS)
+
+    assert response.status_code == 400
+    assert response.json()["error"] == "invalid JSON body"
+
+
+def test_event_record_count_is_capped_before_inserting_answers(client, monkeypatch):
+    monkeypatch.setattr(sys.modules["app"], "MAX_EVENT_RECORDS", 5)
+    answers = [
+        {"name": f"record-{i}.local.", "rtype": "TXT", "rdata": "value",
+         "section": "answer"}
+        for i in range(5)
+    ]
+
+    accepted = client.post(
+        "/api/events",
+        json={"sensor_id": "test", "events": [
+            _mdns("192.0.2.50", "aa:bb:cc:dd:ee:ff", is_response=0, answers=answers)
+        ]},
+        headers=_SENSOR_HEADERS,
+    )
+    assert accepted.json()["accepted"] == 1
+    assert _row_count("answers") == 5
+
+    rejected = client.post(
+        "/api/events",
+        json={"sensor_id": "test", "events": [
+            _mdns("192.0.2.50", "aa:bb:cc:dd:ee:ff", is_response=0,
+                  answers=answers + [answers[0]])
+        ]},
+        headers=_SENSOR_HEADERS,
+    )
+    assert rejected.json()["accepted"] == 0
+    assert rejected.json()["rejected"] == 1
+    assert _row_count("answers") == 5
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        _mdns("192.0.2.50", "aa:bb:cc:dd:ee:ff", answers="not a list"),
+        _mdns("192.0.2.50", "aa:bb:cc:dd:ee:ff", questions="not a list"),
+        {"kind": "igmp", "src_ip": "192.0.2.50",
+         "src_mac": "aa:bb:cc:dd:ee:ff", "groups": "not a list"},
+    ],
+)
+def test_event_record_fields_must_be_lists(client, event):
+    response = client.post(
+        "/api/events", json={"sensor_id": "test", "events": [event]},
+        headers=_SENSOR_HEADERS,
+    )
+
+    assert response.json()["accepted"] == 0
+    assert response.json()["rejected"] == 1
+    assert _row_count("packets") == 0
+    assert _row_count("answers") == 0
+
+
+def test_heartbeat_rejects_non_object_json(client):
+    response = client.post("/api/heartbeat", json=[], headers=_SENSOR_HEADERS)
+
+    assert response.status_code == 400
+    assert response.json()["error"] == "expected a JSON object"
+    assert _row_count("sensors") == 0
+
+
+def test_ingest_clamps_future_event_timestamp(client):
+    app_mod = sys.modules["app"]
+    event = _mdns("192.0.2.50", "aa:bb:cc:dd:ee:ff")
+    event["ts"] = 9999999999
+    response = client.post(
+        "/api/events", json={"sensor_id": "test", "events": [event]},
+        headers=_SENSOR_HEADERS,
+    )
+
+    assert response.json()["accepted"] == 1
+    with sqlite3.connect(os.environ["DB_PATH"]) as conn:
+        stored_ts = conn.execute("SELECT ts FROM packets").fetchone()[0]
+    assert stored_ts <= time.time() + app_mod.TS_MAX_SKEW_SECONDS
