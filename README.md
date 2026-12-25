@@ -31,14 +31,16 @@ smart TVs, Josh.ai).
 
 **Zero-clone deploy** — grab `deploy/docker-compose.yml`, then:
 
-1. If the GHCR packages are public, skip this. Otherwise, one-time:
+1. Create `.env` next to the compose file with a shared sensor token:
+   `printf 'SENSOR_TOKEN=%s\n' "$(openssl rand -hex 32)" > .env`
+2. If the GHCR packages are public, skip this. Otherwise, one-time:
    `docker login ghcr.io -u <github-user>` with a PAT (`read:packages` scope)
    so the NAS can pull the private images.
-2. Find the interface carrying your primary VLAN: `ip link` on the NAS —
+3. Find the interface carrying your primary VLAN: `ip link` on the NAS —
    commonly `eth0`, or `ovs_eth0` when bonded/Open vSwitch. Set it as
    `INTERFACE` in the compose file.
-3. `docker compose up -d`
-4. Open `http://<synology-ip>:8053`.
+4. `docker compose up -d`
+5. Open `http://<synology-ip>:8053`.
 
 Images are built and published to GHCR automatically on every push to `main`
 (`.github/workflows/build-images.yml`).
@@ -59,7 +61,7 @@ UDM Pro/Max runs UniFi OS with Docker available — a sensor can run directly on
 the gateway, where every VLAN bridge (`br0`, `br20`, …) is visible:
 
 ```
-INTERFACE=br20 COLLECTOR_URL=http://<collector>:8053 docker run --net=host ...
+SENSOR_TOKEN=<same-token-as-collector> INTERFACE=br20 COLLECTOR_URL=http://<collector>:8053 docker run --net=host ...
 ```
 
 ## What the dashboard shows
@@ -96,8 +98,9 @@ INTERFACE=br20 COLLECTOR_URL=http://<collector>:8053 docker run --net=host ...
 
 ```
 pip install dnslib
-python3 collector/app.py &          # collector on :8053, DB in /data or ./data
-INTERFACE=eth0 COLLECTOR_URL=http://127.0.0.1:8053 python3 sensor/sensor.py &
+export SENSOR_TOKEN="$(openssl rand -hex 32)"
+SENSOR_TOKEN="$SENSOR_TOKEN" python3 collector/app.py &  # collector on :8053, DB in /data or ./data
+SENSOR_TOKEN="$SENSOR_TOKEN" INTERFACE=eth0 COLLECTOR_URL=http://127.0.0.1:8053 python3 sensor/sensor.py &
 python3 tools/simulator.py --rate 3 # synthetic Sonos/ATV/Josh traffic
 # open http://localhost:8053
 ```
@@ -113,9 +116,10 @@ Set `DB_PATH=/tmp/mdns.db` to keep the demo DB out of the way.
   and query the API. The data is mDNS metadata only (device names, service
   types), but treat port 8053 as LAN-only. Firewall it or bind behind a proxy
   if that matters to you.
-- **Ingest auth is optional** — set `SENSOR_TOKEN` on both collector and
-  sensors to require an `X-Sensor-Token` header on `/api/events`. Unset = open
-  ingest (fine on a trusted LAN).
+- **Ingest requires authentication** — set the same `SENSOR_TOKEN` on the
+  collector and sensors. Unset returns 503, a mismatched `X-Sensor-Token`
+  returns 401, and non-JSON content types return 415 (blocking cross-site
+  `text/plain` POSTs) on `/api/events` and `/api/heartbeat`.
 - **Sensor privileges** — needs `network_mode: host` and `NET_RAW` to sniff.
   It only reads packets; it transmits nothing except HTTP to the collector.
 - **Collector runs non-root** inside its container (uid 1000).
@@ -138,7 +142,7 @@ Set `DB_PATH=/tmp/mdns.db` to keep the demo DB out of the way.
 | `COLLECTOR_URL` | sensor | — | where to POST events |
 | `INTERFACE` | sensor | — | interface to sniff |
 | `SENSOR_ID` | sensor | hostname | label in dashboard |
-| `SENSOR_TOKEN` | both | unset | shared secret for ingest auth (`X-Sensor-Token` header) |
+| `SENSOR_TOKEN` | both | required | shared secret for ingest auth (`X-Sensor-Token` header) |
 | `BATCH_SECONDS` / `BATCH_MAX` | sensor | 2 / 500 | flush tuning |
 | `CHATTY_PPS` | collector | 5 | pps threshold for chatty alert |
 | `RETENTION_HOURS` | collector | 72 | packet/question/answer retention |

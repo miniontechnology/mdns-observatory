@@ -26,10 +26,11 @@ _ENV_KEYS = ("DB_PATH", "SENSOR_TOKEN", "DASHBOARD_TOKEN", "UNIFI_HOST")
 
 @pytest.fixture()
 def client(tmp_path):
-    """Fresh app on a throwaway DB with auth disabled (open ingest + dashboard)."""
+    """Fresh app on a throwaway DB with token-authenticated ingest."""
     saved = {k: os.environ.get(k) for k in _ENV_KEYS}
     os.environ["DB_PATH"] = str(tmp_path / "test.db")
-    for k in ("SENSOR_TOKEN", "DASHBOARD_TOKEN", "UNIFI_HOST"):
+    os.environ["SENSOR_TOKEN"] = "test-token"
+    for k in ("DASHBOARD_TOKEN", "UNIFI_HOST"):
         os.environ.pop(k, None)
     sys.modules.pop("app", None)
     app_mod = importlib.import_module("app")
@@ -51,7 +52,7 @@ def _ingest(client, events, sensor_id="test-sensor", interface="eth0", stats=Non
     body = {"sensor_id": sensor_id, "interface": interface, "events": events}
     if stats is not None:
         body["stats"] = stats
-    r = client.post("/api/events", json=body)
+    r = client.post("/api/events", json=body, headers={"X-Sensor-Token": "test-token"})
     assert r.status_code == 200, r.text
     return r.json()
 
@@ -293,7 +294,8 @@ def test_map_matrix_distinguishes_observed_not_observed_and_no_coverage(client, 
     _ingest(client, [_announcement(10, now, "192.0.2.51")], sensor_id="mirror")
     question = _mdns("192.0.2.3", "aa:bb:cc:dd:ee:01", vlan=20, is_response=0)
     _ingest(client, [question], sensor_id="west")
-    client.post("/api/heartbeat", json={"sensor_id": "idle", "interface": "eth0"})
+    client.post("/api/heartbeat", json={"sensor_id": "idle", "interface": "eth0"},
+                headers={"X-Sensor-Token": "test-token"})
 
     result = client.get("/api/map/matrix").json()
     columns = {c["id"]: c for c in result["columns"]}
@@ -487,13 +489,15 @@ def test_sensor_stats_absent_does_not_clobber(client):
 
 def test_sensor_stats_via_heartbeat(client):
     """An idle sensor reports counters on the heartbeat, not just on ingest."""
-    client.post("/api/heartbeat", json={"sensor_id": "idle", "interface": "eth0"})
+    client.post("/api/heartbeat", json={"sensor_id": "idle", "interface": "eth0"},
+                headers={"X-Sensor-Token": "test-token"})
     st = client.get("/api/status").json()
     sensor = next(s for s in st["sensors"] if s["sensor_id"] == "idle")
     assert sensor["stats_ts"] is None  # liveness only, no stats yet
 
     client.post("/api/heartbeat", json={"sensor_id": "idle", "interface": "eth0",
-                                        "stats": {"dropped": 0, "parse_errors": 2, "sent": 7}})
+                                        "stats": {"dropped": 0, "parse_errors": 2, "sent": 7}},
+                headers={"X-Sensor-Token": "test-token"})
     st = client.get("/api/status").json()
     sensor = next(s for s in st["sensors"] if s["sensor_id"] == "idle")
     assert sensor["sent"] == 7

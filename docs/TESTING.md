@@ -20,9 +20,14 @@ being ignored.
 End-to-end smoke test (sensor → collector → dashboard):
 
 ```
+# Create .env beside the compose file; both services use this shared token.
+printf 'SENSOR_TOKEN=%s\n' "$(openssl rand -hex 32)" > .env
 docker compose up -d --build          # or the published images
 python3 tools/simulator.py --rate 5   # emits mDNS + IGMP traffic; needs sudo
 ```
+
+Manual JSON requests to `/api/events` or `/api/heartbeat` must include
+`-H 'X-Sensor-Token: <same-token>' -H 'Content-Type: application/json'`.
 
 Then fire one SSDP datagram by hand (no root needed — it's a normal UDP send):
 
