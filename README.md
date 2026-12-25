@@ -64,6 +64,8 @@ the gateway, where every VLAN bridge (`br0`, `br20`, …) is visible:
 ```
 SENSOR_TOKEN=<same-token-as-collector> INTERFACE=br20 COLLECTOR_URL=http://<collector>:8053 docker run --net=host ...
 ```
+With `SENSOR_TOKEN` set, the collector URL must use `https://` unless it is a
+loopback address.
 
 ## What the dashboard shows
 
@@ -110,9 +112,10 @@ Set `DB_PATH=/tmp/mdns.db` to keep the demo DB out of the way.
 
 ## Security notes
 
-- **No TLS** — sensor→collector traffic and the dashboard are plain HTTP. This
-  is designed for a trusted LAN. If you expose the collector beyond the LAN,
-  put it behind a reverse proxy with TLS and auth.
+- **Sensor transport** — a sensor refuses to send `SENSOR_TOKEN` over plain
+  HTTP to a non-loopback collector. HTTPS is supported, with an optional
+  `COLLECTOR_CA_BUNDLE` for the proxy's CA. The dashboard itself remains plain
+  HTTP unless you put it behind a TLS reverse proxy.
 - **Dashboard/API has no auth** — anyone on the network can read the dashboard
   and query the API. The data is mDNS metadata only (device names, service
   types), but treat port 8053 as LAN-only. Firewall it or bind behind a proxy
@@ -121,9 +124,60 @@ Set `DB_PATH=/tmp/mdns.db` to keep the demo DB out of the way.
   collector and sensors. Unset returns 503, a mismatched `X-Sensor-Token`
   returns 401, and non-JSON content types return 415 (blocking cross-site
   `text/plain` POSTs) on `/api/events` and `/api/heartbeat`.
-- **Sensor privileges** — needs `network_mode: host` and `NET_RAW` to sniff.
-  It only reads packets; it transmits nothing except HTTP to the collector.
+- **Sensor privileges** — runs as non-root uid 1000 and needs
+  `network_mode: host` to sniff. `NET_RAW` is granted via a file capability on
+  the Python interpreter; all other capabilities are dropped. Its root
+  filesystem is read-only.
 - **Collector runs non-root** inside its container (uid 1000).
+
+## Remote sensors over TLS
+
+Put a TLS reverse proxy on the collector host and bind collector port 8053 to
+loopback so it is not published directly on the LAN. Set
+`COLLECTOR_BIND_IP=127.0.0.1` in the shell or `.env` before starting Compose.
+The local sensor can still reach the collector at `127.0.0.1`; if you bind to
+one LAN IP instead, the local sensor's URL must use that IP.
+
+> **Loopback publish caveat:** Docker Engine versions before 28.0 (as shipped
+> with older Synology Container Manager versions) can allow hosts on the same
+> LAN segment to reach ports published on `127.0.0.1`. Check the Engine version
+> with `docker version`. On those versions, also block TCP 8053 from the LAN in
+> the NAS firewall (Synology: Control Panel → Security → Firewall), or run the
+> TLS proxy as a Compose service on the collector's network and remove the
+> collector's `ports:` mapping entirely.
+
+For Caddy, an internal CA is convenient for a private collector hostname:
+
+```caddyfile
+collector.lan {
+    tls internal
+    reverse_proxy 127.0.0.1:8053
+}
+```
+
+Export Caddy's root CA from its data directory at
+`pki/authorities/local/root.crt` and provide it to each remote sensor.
+
+An nginx alternative:
+
+```nginx
+server {
+    listen 443 ssl;
+    ssl_certificate /etc/nginx/certs/collector.crt;
+    ssl_certificate_key /etc/nginx/certs/collector.key;
+
+    location / {
+        proxy_pass http://127.0.0.1:8053;
+    }
+}
+```
+
+Configure remote sensors with `COLLECTOR_URL=https://collector.lan`,
+`SENSOR_TOKEN` matching the collector, and `COLLECTOR_CA_BUNDLE` pointing to
+the mounted CA file. Because the sensor container has a read-only root
+filesystem, mount the CA read-only, for example:
+`./collector-ca.crt:/certs/ca.crt:ro`, and set
+`COLLECTOR_CA_BUNDLE=/certs/ca.crt`.
 
 ## What it captures
 
@@ -141,6 +195,8 @@ Set `DB_PATH=/tmp/mdns.db` to keep the demo DB out of the way.
 | Var | Component | Default | Purpose |
 |---|---|---|---|
 | `COLLECTOR_URL` | sensor | — | where to POST events |
+| `COLLECTOR_CA_BUNDLE` | sensor | unset | CA bundle used to verify the collector's TLS certificate |
+| `COLLECTOR_BIND_IP` | compose | unset (all interfaces) | host IP to publish collector port 8053 on |
 | `INTERFACE` | sensor | — | interface to sniff |
 | `SENSOR_ID` | sensor | hostname | label in dashboard |
 | `SENSOR_TOKEN` | both | required | shared secret for ingest auth (`X-Sensor-Token` header) |
