@@ -579,6 +579,13 @@ def test_ingest_rejects_invalid_content_length(client):
     assert _row_count("sensors") == 0
 
 
+def test_ingest_rejects_deeply_nested_json(client):
+    response = client.post("/api/events", content=b"[" * 100000)
+
+    assert response.status_code == 400
+    assert response.json()["error"] == "invalid JSON body"
+
+
 def test_event_record_count_is_capped_before_inserting_answers(client, monkeypatch):
     monkeypatch.setattr(sys.modules["app"], "MAX_EVENT_RECORDS", 5)
     answers = [

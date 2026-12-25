@@ -606,7 +606,7 @@ async def _read_json_body(request: Request):
         )
     try:
         body = json.loads(bytes(body_bytes))
-    except ValueError:
+    except (ValueError, RecursionError):
         return None, JSONResponse(
             {"ok": False, "error": "invalid JSON body"}, status_code=400
         )
