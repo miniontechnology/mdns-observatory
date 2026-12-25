@@ -45,7 +45,9 @@ EOF
 ```
 
 Expected: it appears in **SSDP activity** and the **UPnP devices** card within
-~10 s, and `curl localhost:8053/api/ssdp` returns it.
+~10 s, and `curl -H 'X-Dashboard-Token: <configured-token>' localhost:8053/api/ssdp`
+returns it. Configure `DASHBOARD_TOKEN` on the collector first, or explicitly
+set `DASHBOARD_AUTH=off` for an unauthenticated test deployment.
 
 ## Real-network tier — what to check on the live deployment
 

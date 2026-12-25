@@ -4,8 +4,11 @@
 #   1. If the GHCR packages are public, skip to step 2. Otherwise, one-time:
 #      docker login ghcr.io -u <github-user>  (password = PAT with read:packages)
 #   2. Set INTERFACE to your LAN interface (check `ip link`; often eth0 or ovs_eth0)
-#   3. docker compose up -d
-#   4. Dashboard: http://<synology-ip>:8053
+#   3. Create .env with DASHBOARD_TOKEN=<long random value>
+#      (e.g. openssl rand -hex 32)
+#   4. docker compose up -d
+#   5. Dashboard: http://<synology-ip>:8053 — paste the token into the prompt
+#      (avoid ?token= URLs: the request line, token included, lands in access logs)
 #
 # To build from source instead (dev): uncomment the build: lines below and run
 #   docker compose up -d --build
@@ -28,6 +31,9 @@ services:
       CHATTY_PPS: "5"          # src sustaining >5 pps over a minute is flagged
       RETENTION_HOURS: "72"    # auto-housekeeping: events older than this are purged
       SENSOR_TOKEN: "${SENSOR_TOKEN:?set SENSOR_TOKEN in .env (e.g. openssl rand -hex 32)}"
+      DASHBOARD_TOKEN: "${DASHBOARD_TOKEN:-}"  # REQUIRED: /api/* reads are refused until set (put it in .env); paste it into the dashboard prompt
+      # DASHBOARD_AUTH: "off"   # explicit opt-out: open dashboard/API to anyone who can reach :8053 (not recommended)
+      ALLOWED_HOSTS: "${ALLOWED_HOSTS:-localhost}"  # hostnames the dashboard is reached by (comma-separated, e.g. nas.lan,mdns.example.com); IP-address URLs always work
       # --- optional UniFi controller enrichment (see collector/unifi.py) ---
       # UNIFI_HOST: "https://192.168.1.1"
       # UNIFI_API_KEY: ""

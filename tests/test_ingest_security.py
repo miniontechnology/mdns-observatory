@@ -9,7 +9,10 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "collector"))
 
-_ENV_KEYS = ("DB_PATH", "SENSOR_TOKEN", "DASHBOARD_TOKEN", "UNIFI_HOST")
+_ENV_KEYS = (
+    "DB_PATH", "SENSOR_TOKEN", "DASHBOARD_TOKEN", "DASHBOARD_AUTH",
+    "ALLOWED_HOSTS", "UNIFI_HOST",
+)
 
 
 @contextmanager
@@ -22,6 +25,8 @@ def _client_context(tmp_path, token):
         os.environ["SENSOR_TOKEN"] = token
     for key in ("DASHBOARD_TOKEN", "UNIFI_HOST"):
         os.environ.pop(key, None)
+    os.environ["DASHBOARD_AUTH"] = "off"
+    os.environ["ALLOWED_HOSTS"] = "testserver"
     sys.modules.pop("app", None)
     app_mod = importlib.import_module("app")
     from fastapi.testclient import TestClient

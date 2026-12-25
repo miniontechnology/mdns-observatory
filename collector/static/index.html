@@ -395,7 +395,7 @@ async function openHost(ip, mac) {
   } catch (e) {
     if (e && e.status === 401) {
       onFetchError(e);  // surface the auth banner + unauthorized pills
-      $('hm-body').innerHTML = '<span class="pill high">unauthorized — enter the dashboard token</span>';
+      $('hm-body').textContent = dashboardAuthMessage(e);
     } else {
       $('hm-body').innerHTML = '<span class="pill high">failed to load: ' + esc(String(e)) + '</span>';
     }
@@ -552,7 +552,8 @@ window.addEventListener('resize', () => draw(lastSeries));
    (X-Dashboard-Token header). The dashboard picks the token up once from its own
    URL's query string and remembers it for the session so reloads keep working;
    sending it as a header rather than a query param keeps it out of access logs.
-   Unset token = open LAN dashboard, requests go out unauthenticated as before. */
+   With no token configured, /api/* reads are refused unless auth is explicitly
+   disabled on the collector. */
 const DASH_TOKEN = (() => {
   const t = new URLSearchParams(location.search).get('token') || '';
   try {
@@ -574,7 +575,14 @@ async function j(url) {
   // Never let an error body render as data: a 401 {ok:false} parsed as a payload
   // would make every panel show empty/undefined and the alerts panel would claim
   // "no alerts — network looks healthy" while the collector is unauthorized.
-  if (!r.ok) { const err = new Error('HTTP ' + r.status); err.status = r.status; throw err; }
+  if (!r.ok) {
+    const err = new Error('HTTP ' + r.status);
+    err.status = r.status;
+    if (r.status === 401) {
+      try { err.code = (await r.json()).error; } catch (e) { /* non-JSON response */ }
+    }
+    throw err;
+  }
   return r.json();
 }
 
@@ -583,14 +591,24 @@ async function j(url) {
    wrong). Surface it with a login prompt instead of letting empty 401 bodies
    render as data — an observability dashboard that says "network looks healthy"
    while it is unauthorized and blind is worse than one that says "unauthorized". */
+function dashboardAuthMessage(e) {
+  if (e && e.code === 'dashboard_token_unset') {
+    return 'Collector has no DASHBOARD_TOKEN configured — set DASHBOARD_TOKEN (or DASHBOARD_AUTH=off) on the collector.';
+  }
+  return 'Unauthorized — enter the dashboard token above to load data.';
+}
 function onFetchError(e) {
   if (!e || e.status !== 401) return false;
   const b = $('auth-banner');
   if (b && b.hidden) { b.hidden = false; const t = $('auth-token'); if (t) t.focus(); }
-  setPill('hs-alerts', 'high', '● unauthorized', 'collector requires a dashboard token — enter it above');
-  setPill('hs-rate', 'high', '● no data', 'unauthorized — enter the dashboard token');
-  $('alerts').innerHTML = '<span class="muted">unauthorized — enter the dashboard token above to load data.</span>';
-  $('updated').textContent = 'unauthorized — enter dashboard token';
+  const message = dashboardAuthMessage(e);
+  const authMsg = document.querySelector('.auth-msg');
+  if (authMsg) authMsg.textContent = '⚠ ' + message;
+  const unset = e.code === 'dashboard_token_unset';
+  setPill('hs-alerts', 'high', unset ? '● dashboard auth unavailable' : '● unauthorized', message);
+  setPill('hs-rate', 'high', '● no data', message);
+  $('alerts').textContent = message;
+  $('updated').textContent = message;
   return true;
 }
 $('auth-connect').addEventListener('click', () => {
