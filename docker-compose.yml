@@ -15,10 +15,11 @@ services:
     container_name: mdns-collector
     restart: unless-stopped
     # Set COLLECTOR_BIND_IP (shell or .env) to 127.0.0.1 for a same-host TLS
-    # proxy, or one LAN IP to avoid all interfaces; the local sensor needs
-    # 0.0.0.0 or 127.0.0.1.
+    # proxy, or one IP to restrict the binding (IPv6 literals need brackets,
+    # e.g. [::1]). Unset publishes on all IPv4+IPv6 interfaces; the local
+    # sensor needs 0.0.0.0 or 127.0.0.1.
     ports:
-      - "${COLLECTOR_BIND_IP:-0.0.0.0}:8053:8053"
+      - "${COLLECTOR_BIND_IP:-}:8053:8053"
     volumes:
       - collector-data:/data
     environment:

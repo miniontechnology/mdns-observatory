@@ -183,7 +183,7 @@ filesystem, mount the CA read-only, for example:
 |---|---|---|---|
 | `COLLECTOR_URL` | sensor | — | where to POST events |
 | `COLLECTOR_CA_BUNDLE` | sensor | unset | CA bundle used to verify the collector's TLS certificate |
-| `COLLECTOR_BIND_IP` | compose | `0.0.0.0` | host IP to publish collector port 8053 on |
+| `COLLECTOR_BIND_IP` | compose | unset (all interfaces) | host IP to publish collector port 8053 on |
 | `INTERFACE` | sensor | — | interface to sniff |
 | `SENSOR_ID` | sensor | hostname | label in dashboard |
 | `SENSOR_TOKEN` | both | unset | shared secret for ingest auth (`X-Sensor-Token` header) |
