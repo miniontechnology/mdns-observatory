@@ -6,6 +6,7 @@ a dashboard plus JSON API.
 """
 
 import hmac
+import ipaddress
 import json
 import logging
 import os
@@ -20,6 +21,7 @@ import unifi
 from fastapi import FastAPI, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 DB_PATH = os.environ.get("DB_PATH", "/data/mdns.db")
 CHATTY_PPS = float(os.environ.get("CHATTY_PPS", "5"))  # src sustaining >this pps over a minute is "chatty"
@@ -36,9 +38,16 @@ DEFAULT_RECORD_TTL = 4500
 # Optional shared secret: when set, sensors must send it as X-Sensor-Token.
 # Leave unset on a trusted LAN to skip auth entirely.
 SENSOR_TOKEN = os.environ.get("SENSOR_TOKEN", "")
-# Optional dashboard auth: when set, /api/* requires X-Dashboard-Token (or
-# ?token=); /healthz and the static dashboard stay open so the prompt can load.
+# Dashboard/API reads fail closed unless DASHBOARD_TOKEN is set or
+# DASHBOARD_AUTH=off explicitly opts out; the static dashboard stays open.
 DASHBOARD_TOKEN = os.environ.get("DASHBOARD_TOKEN", "")
+DASHBOARD_AUTH_DISABLED = os.environ.get("DASHBOARD_AUTH", "on").strip().lower() in (
+    "off", "false", "0", "no", "disabled"
+)
+ALLOWED_HOSTS = [
+    host.strip() for host in os.environ.get("ALLOWED_HOSTS", "localhost").split(",")
+    if host.strip()
+]
 
 
 def _secret_eq(a: str, b: str) -> bool:
@@ -78,6 +87,15 @@ def _sensor_stats(body: dict) -> Optional[dict]:
 
 
 log = logging.getLogger("mdns.collector")
+if not DASHBOARD_TOKEN:
+    if DASHBOARD_AUTH_DISABLED:
+        log.warning(
+            "dashboard auth disabled via DASHBOARD_AUTH=off — /api/* readable by anyone who can reach the collector"
+        )
+    else:
+        log.warning(
+            "DASHBOARD_TOKEN not set — /api/* reads refused; set DASHBOARD_TOKEN or DASHBOARD_AUTH=off"
+        )
 app = FastAPI(title="mDNS Observatory")
 _local = threading.local()
 # RLock: the housekeeping sweep is re-entered from the ingest path (same thread).
@@ -98,31 +116,101 @@ SENSOR_INGEST_PATHS = frozenset({"/api/events", "/api/heartbeat"})
 
 @app.middleware("http")
 async def dashboard_auth(request: Request, call_next):
-    """Opt-in dashboard auth. When DASHBOARD_TOKEN is set, every /api/* call
-    needs X-Dashboard-Token (or Authorization: Bearer); /healthz, static files,
-    and the sensor-ingest endpoints stay open (ingest authenticates with
-    SENSOR_TOKEN) so the dashboard login prompt loads and sensors keep reporting.
-    Unset = open LAN dashboard.
+    """Fail closed on dashboard/API reads unless auth is explicitly disabled.
+
+    When DASHBOARD_TOKEN is set, every /api/* call except sensor ingest needs
+    X-Dashboard-Token or Authorization: Bearer. Without a token, reads are
+    refused unless DASHBOARD_AUTH=off. Health, static files, and sensor-ingest
+    endpoints stay open so the dashboard prompt loads and sensors keep reporting.
 
     Query-string tokens are NOT accepted: they leak into access logs, browser
     history, and proxy logs. The dashboard bootstraps from ?token=*** once,
     stores it in sessionStorage, then sends it as a header on every request.
     """
     path = request.url.path
-    if (
-        not DASHBOARD_TOKEN
-        or path == "/healthz"
-        or path in SENSOR_INGEST_PATHS
-        or not path.startswith("/api/")
-    ):
+    if path == "/healthz" or path in SENSOR_INGEST_PATHS or not path.startswith("/api/"):
         return await call_next(request)
-    supplied = request.headers.get("x-dashboard-token", "")
-    auth = request.headers.get("authorization", "")
-    if auth.startswith("Bearer ") and _secret_eq(auth[7:], DASHBOARD_TOKEN):
+    if DASHBOARD_TOKEN:
+        supplied = request.headers.get("x-dashboard-token", "")
+        auth = request.headers.get("authorization", "")
+        if auth.startswith("Bearer ") and _secret_eq(auth[7:], DASHBOARD_TOKEN):
+            return await call_next(request)
+        if _secret_eq(supplied, DASHBOARD_TOKEN):
+            return await call_next(request)
+        return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
+    if DASHBOARD_AUTH_DISABLED:
         return await call_next(request)
-    if _secret_eq(supplied, DASHBOARD_TOKEN):
-        return await call_next(request)
-    return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
+    return JSONResponse(
+        {"ok": False, "error": "dashboard_token_unset"}, status_code=401
+    )
+
+
+def _is_ip_literal_host(host: str) -> bool:
+    """Return whether a Host value contains an IP literal and optional port."""
+    def valid_port(port: str) -> bool:
+        return (
+            port.isascii()
+            and port.isdigit()
+            and len(port) <= 5
+            and int(port) <= 65535
+        )
+
+    if not host or host != host.strip():
+        return False
+    if host.startswith("["):
+        closing = host.find("]")
+        if closing < 0:
+            return False
+        address, suffix = host[1:closing], host[closing + 1:]
+        if suffix and (not suffix.startswith(":") or not valid_port(suffix[1:])):
+            return False
+        try:
+            ipaddress.ip_address(address)
+            return True
+        except ValueError:
+            return False
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        pass
+    address, separator, port = host.rpartition(":")
+    if not separator or not valid_port(port):
+        return False
+    try:
+        return ipaddress.ip_address(address).version == 4
+    except ValueError:
+        return False
+
+
+class HostGuard:
+    """Allow configured hostnames while permitting IP-literal hosts."""
+
+    def __init__(self, app, allowed_hosts):
+        self.app = app
+        self.trusted_hosts = TrustedHostMiddleware(
+            app, allowed_hosts=allowed_hosts, www_redirect=False
+        )
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] not in ("http", "websocket"):
+            await self.app(scope, receive, send)
+            return
+        if scope.get("path") in SENSOR_INGEST_PATHS:
+            await self.app(scope, receive, send)
+            return
+        raw_host = next(
+            (value for name, value in scope.get("headers", ()) if name == b"host"),
+            b"",
+        )
+        host = raw_host.decode("latin-1")
+        if _is_ip_literal_host(host):
+            await self.app(scope, receive, send)
+            return
+        await self.trusted_hosts(scope, receive, send)
+
+
+app.add_middleware(HostGuard, allowed_hosts=ALLOWED_HOSTS)
 
 
 def db() -> sqlite3.Connection:
@@ -1424,4 +1512,8 @@ app.mount("/static", StaticFiles(directory=STATIC), name="static")
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", "8053")))
+    uvicorn.run(
+        app,
+        host=os.environ.get("BIND_HOST", "0.0.0.0"),
+        port=int(os.environ.get("PORT", "8053")),
+    )
