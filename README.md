@@ -133,6 +133,14 @@ loopback so it is not published directly on the LAN. Set
 The local sensor can still reach the collector at `127.0.0.1`; if you bind to
 one LAN IP instead, the local sensor's URL must use that IP.
 
+> **Loopback publish caveat:** Docker Engine versions before 28.0 (as shipped
+> with older Synology Container Manager versions) can allow hosts on the same
+> LAN segment to reach ports published on `127.0.0.1`. Check the Engine version
+> with `docker version`. On those versions, also block TCP 8053 from the LAN in
+> the NAS firewall (Synology: Control Panel → Security → Firewall), or run the
+> TLS proxy as a Compose service on the collector's network and remove the
+> collector's `ports:` mapping entirely.
+
 For Caddy, an internal CA is convenient for a private collector hostname:
 
 ```caddyfile
