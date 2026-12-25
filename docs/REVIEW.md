@@ -90,7 +90,7 @@ Then: re-review the branch with a usability focus (live smoke test + browser wal
 
 - CI action SHA pinning (maintainer call; S8).
 - Dashboard authentication beyond the optional token (LAN trust model is a documented design choice).
-- `:latest` image tag policy in compose (documented; SHA tags exist in CI).
+- Compose now pins a SHA tag via `IMAGE_TAG` (avoids unreviewed `:latest`).
 
 ## Remediation status — branch `fix/housekeeping-ui-security`
 

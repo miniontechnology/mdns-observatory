@@ -5,12 +5,17 @@
 #   3. docker compose up -d
 #   4. Dashboard: http://<synology-ip>:8053
 #
+# Images are pinned to an immutable commit-SHA tag pushed by CI. To upgrade, set
+# IMAGE_TAG=<full commit sha from main> (e.g. in a .env next to this file), then
+# run `docker compose pull && docker compose up -d`. Avoid :latest, which tracks
+# main unreviewed.
+#
 # To build from source instead (dev): uncomment the build: lines below and run
 #   docker compose up -d --build
 
 services:
   collector:
-    image: ghcr.io/miniontechnology/mdns-observatory-collector:latest
+    image: ghcr.io/miniontechnology/mdns-observatory-collector:${IMAGE_TAG:-449bd78be8710295b8595dd15d9f69c3e4b3b521}
     # build: ./collector
     container_name: mdns-collector
     restart: unless-stopped
@@ -39,7 +44,7 @@ services:
       start_period: 15s
 
   sensor:
-    image: ghcr.io/miniontechnology/mdns-observatory-sensor:latest
+    image: ghcr.io/miniontechnology/mdns-observatory-sensor:${IMAGE_TAG:-449bd78be8710295b8595dd15d9f69c3e4b3b521}
     # build: ./sensor
     container_name: mdns-sensor
     restart: unless-stopped

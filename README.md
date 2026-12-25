@@ -43,6 +43,11 @@ smart TVs, Josh.ai).
 Images are built and published to GHCR automatically on every push to `main`
 (`.github/workflows/build-images.yml`).
 
+Compose pins images to an immutable commit-SHA tag by default. To upgrade, set
+`IMAGE_TAG=<full commit sha from main>` (for example, in a `.env` next to the
+compose file), then run `docker compose pull && docker compose up -d`; avoid
+`:latest`, which tracks main without review.
+
 **Dev/local build** — the root `docker-compose.yml` pulls published images by
 default; uncomment the `build:` lines to build from source instead
 (`docker compose up -d --build`). `deploy/docker-compose.yml` is an identical
