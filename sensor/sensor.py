@@ -2,10 +2,11 @@
 """mDNS Observatory sensor.
 
 Captures UDP/5353 traffic off a raw AF_PACKET socket, parses it with dnslib,
-and ships events in batches to the collector over HTTP.
+and ships events in batches to the collector over HTTP(S).
 
 Environment:
     COLLECTOR_URL   e.g. http://192.168.1.10:8053   (required)
+    COLLECTOR_CA_BUNDLE  CA bundle path for collector TLS (optional)
     INTERFACE       interface to sniff, e.g. eth0    (required)
     SENSOR_ID       label for this sensor            (default: hostname)
     SENSOR_TOKEN    shared secret; sent as X-Sensor-Token when the
@@ -18,6 +19,7 @@ Environment:
 """
 
 import logging
+import ipaddress
 import os
 import signal
 import socket
@@ -26,6 +28,7 @@ import sys
 import threading
 import time
 from collections import deque
+from urllib.parse import urlsplit
 
 import requests
 from dnslib import DNSRecord, QTYPE, RCODE
@@ -42,6 +45,7 @@ HEARTBEAT_SECONDS = float(os.environ.get("HEARTBEAT_SECONDS", "30"))
 MAX_BACKOFF_SECONDS = 60.0
 SENSOR_TOKEN = os.environ.get("SENSOR_TOKEN", "")
 _HEADERS = {"X-Sensor-Token": SENSOR_TOKEN} if SENSOR_TOKEN else {}
+_VERIFY = True
 
 ETH_P_ALL = 0x0003
 ETH_P_8021Q = 0x8100
@@ -72,6 +76,48 @@ _running = True
 _queue = deque()  # bounded by QUEUE_MAX; oldest dropped when full
 _lock = threading.Lock()
 _stats = {"dropped": 0, "parse_errors": 0, "sent": 0}
+
+
+def collector_tls_verify(url: str, token: str, ca_bundle: str = "") -> bool | str:
+    """Validate collector transport settings and return requests' TLS verify value."""
+    try:
+        parsed = urlsplit(url)
+        scheme = parsed.scheme.lower()
+        hostname = parsed.hostname
+    except ValueError as e:
+        raise ValueError("COLLECTOR_URL must be an http:// or https:// URL with a hostname") from e
+    if scheme not in ("http", "https") or not hostname:
+        raise ValueError("COLLECTOR_URL must be an http:// or https:// URL with a hostname")
+
+    hostname = hostname.lower()
+    try:
+        loopback = hostname == "localhost" or ipaddress.ip_address(hostname).is_loopback
+    except ValueError:
+        loopback = hostname == "localhost"
+
+    if token and scheme == "http" and not loopback:
+        raise ValueError(
+            "SENSOR_TOKEN would be sent in cleartext; use https:// (e.g. behind a TLS "
+            "reverse proxy, see README) or a loopback URL"
+        )
+    if token and scheme == "http":
+        proxies = requests.utils.get_environ_proxies(url)
+        if proxies.get("http") or proxies.get("all"):
+            raise ValueError(
+                "an HTTP proxy from the environment would receive SENSOR_TOKEN in cleartext; "
+                "add the collector host to NO_PROXY or use https://"
+            )
+    if not token and scheme == "http" and not loopback:
+        log.warning("telemetry is sent unencrypted and collector ingest is unauthenticated")
+
+    if ca_bundle:
+        if not os.path.isfile(ca_bundle):
+            raise ValueError(f"COLLECTOR_CA_BUNDLE is not a file: {ca_bundle}")
+        if scheme == "http":
+            log.warning("COLLECTOR_CA_BUNDLE is ignored for an http:// collector URL")
+            return True
+        return ca_bundle
+    return True
 
 
 def mac(b: bytes) -> str:
@@ -352,6 +398,8 @@ def _send(batch: list) -> str:
                   "stats": dict(_stats)},
             headers=_HEADERS,
             timeout=10,
+            verify=_VERIFY,
+            allow_redirects=False,
         )
     except requests.RequestException as e:
         log.warning("flush failed (%d events buffered for retry): %s", len(batch), e)
@@ -368,6 +416,10 @@ def _send(batch: list) -> str:
             _stats["sent"] += len(batch)
             return "ok"
         return r1 if r1 != "ok" else r2
+    if 300 <= r.status_code < 400:
+        log.warning("collector redirected batch to %s; dropping %d events",
+                    r.headers.get("Location"), len(batch))
+        return "drop"
     if 400 <= r.status_code < 500:
         log.warning("collector rejected batch (%d), dropping %d events: %s",
                     r.status_code, len(batch), r.text[:200])
@@ -391,6 +443,8 @@ def _send_heartbeat():
                   "stats": dict(_stats)},
             headers=_HEADERS,
             timeout=5,
+            verify=_VERIFY,
+            allow_redirects=False,
         )
     except requests.RequestException as e:
         log.debug("heartbeat failed: %s", e)
@@ -443,6 +497,13 @@ def drain_final(timeout_s: float = 15.0):
 def main():
     global _running
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    global _VERIFY
+    try:
+        _VERIFY = collector_tls_verify(
+            COLLECTOR_URL, SENSOR_TOKEN, os.environ.get("COLLECTOR_CA_BUNDLE", "")
+        )
+    except ValueError as e:
+        sys.exit(f"[sensor] refusing to start: {e}")
     log.info("sensor id=%s iface=%s collector=%s queue_max=%d heartbeat=%ss",
              SENSOR_ID, INTERFACE, COLLECTOR_URL, QUEUE_MAX, HEARTBEAT_SECONDS)
     try:
