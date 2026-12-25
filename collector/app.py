@@ -30,6 +30,7 @@ HOUSEKEEPING_SECONDS = float(os.environ.get("HOUSEKEEPING_SECONDS", "3600"))
 # so a skewed sensor clock can't create rows retention could never age out.
 MAX_INGEST_BYTES = int(os.environ.get("MAX_INGEST_BYTES", str(8 * 1024 * 1024)))
 MAX_INGEST_EVENTS = int(os.environ.get("MAX_INGEST_EVENTS", "5000"))
+MAX_EVENT_RECORDS = int(os.environ.get("MAX_EVENT_RECORDS", "1000"))
 TS_MAX_SKEW_SECONDS = float(os.environ.get("TS_MAX_SKEW_SECONDS", "300"))
 DEFAULT_RECORD_TTL = 4500
 # Optional shared secret: when set, sensors must send it as X-Sensor-Token.
@@ -380,14 +381,27 @@ def _validate_event(ev: dict) -> tuple[bool, str]:
     if not ev.get("src_mac") or not ev.get("src_ip"):
         return False, "missing src_mac or src_ip"
     if kind == "mdns":
-        for q in ev.get("questions", []):
+        questions = ev.get("questions", [])
+        answers = ev.get("answers", [])
+        if not isinstance(questions, list):
+            return False, "questions must be a list"
+        if not isinstance(answers, list):
+            return False, "answers must be a list"
+        if len(questions) + len(answers) > MAX_EVENT_RECORDS:
+            return False, f"too many records (max {MAX_EVENT_RECORDS})"
+        for q in questions:
             if not isinstance(q, dict) or "name" not in q:
                 return False, "malformed question: missing name"
-        for a in ev.get("answers", []):
+        for a in answers:
             if not isinstance(a, dict) or "name" not in a or "rtype" not in a:
                 return False, "malformed answer: missing name or rtype"
     elif kind == "igmp":
-        for g in ev.get("groups", []):
+        groups = ev.get("groups", [])
+        if not isinstance(groups, list):
+            return False, "groups must be a list"
+        if len(groups) > MAX_EVENT_RECORDS:
+            return False, f"too many records (max {MAX_EVENT_RECORDS})"
+        for g in groups:
             if not isinstance(g, dict) or "group" not in g:
                 return False, "malformed igmp group: missing group address"
     return True, ""
@@ -491,19 +505,9 @@ async def ingest(request: Request):
         request.headers.get("x-sensor-token", ""), SENSOR_TOKEN
     ):
         return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
-    length = request.headers.get("content-length")
-    if length and int(length) > MAX_INGEST_BYTES:
-        return JSONResponse({"ok": False, "error": "payload too large"}, status_code=413)
-    # Stream the body with a hard cap so callers that omit Content-Length (or lie
-    # about it) can't exhaust memory before we parse.
-    try:
-        body = await request.json()
-    except ValueError:
-        return JSONResponse({"ok": False, "error": "invalid JSON body"}, status_code=400)
-    except Exception:
-        return JSONResponse({"ok": False, "error": "invalid request body"}, status_code=400)
-    if not isinstance(body, dict):
-        return JSONResponse({"ok": False, "error": "expected a JSON object"}, status_code=400)
+    body, error = await _read_json_body(request)
+    if error:
+        return error
     sensor_id = str(body.get("sensor_id", "unknown"))[:64]
     interface = str(body.get("interface", ""))[:64]
     events = body.get("events", [])
@@ -570,6 +574,49 @@ async def ingest(request: Request):
     return {"ok": True, "received": len(events), "accepted": accepted, "rejected": rejected}
 
 
+async def _read_json_body(request: Request):
+    """Read and decode a bounded JSON object from a request stream."""
+    length = request.headers.get("content-length")
+    if length is not None:
+        try:
+            length_value = int(length)
+        except ValueError:
+            return None, JSONResponse(
+                {"ok": False, "error": "invalid content-length"}, status_code=400
+            )
+        if length_value < 0:
+            return None, JSONResponse(
+                {"ok": False, "error": "invalid content-length"}, status_code=400
+            )
+        if length_value > MAX_INGEST_BYTES:
+            return None, JSONResponse(
+                {"ok": False, "error": "payload too large"}, status_code=413
+            )
+    try:
+        body_bytes = bytearray()
+        async for chunk in request.stream():
+            body_bytes.extend(chunk)
+            if len(body_bytes) > MAX_INGEST_BYTES:
+                return None, JSONResponse(
+                    {"ok": False, "error": "payload too large"}, status_code=413
+                )
+    except Exception:
+        return None, JSONResponse(
+            {"ok": False, "error": "invalid request body"}, status_code=400
+        )
+    try:
+        body = json.loads(bytes(body_bytes))
+    except ValueError:
+        return None, JSONResponse(
+            {"ok": False, "error": "invalid JSON body"}, status_code=400
+        )
+    if not isinstance(body, dict):
+        return None, JSONResponse(
+            {"ok": False, "error": "expected a JSON object"}, status_code=400
+        )
+    return body, None
+
+
 @app.post("/api/heartbeat")
 async def heartbeat(request: Request):
     """Sensor liveness ping — recorded even when no events were captured."""
@@ -577,15 +624,9 @@ async def heartbeat(request: Request):
         request.headers.get("x-sensor-token", ""), SENSOR_TOKEN
     ):
         return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
-    length = request.headers.get("content-length")
-    if length and int(length) > MAX_INGEST_BYTES:
-        return JSONResponse({"ok": False, "error": "payload too large"}, status_code=413)
-    try:
-        body = await request.json()
-    except ValueError:
-        return JSONResponse({"ok": False, "error": "invalid JSON body"}, status_code=400)
-    except Exception:
-        return JSONResponse({"ok": False, "error": "invalid request body"}, status_code=400)
+    body, error = await _read_json_body(request)
+    if error:
+        return error
     sensor_id = str(body.get("sensor_id", "unknown"))[:64]
     interface = str(body.get("interface", ""))[:64]
     c = db()
