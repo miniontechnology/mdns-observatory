@@ -2,6 +2,7 @@ import os
 import sys
 
 import pytest
+import requests
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "sensor"))
 os.environ.setdefault("COLLECTOR_URL", "http://localhost:8053")
@@ -11,6 +12,7 @@ import sensor  # noqa: E402
 
 @pytest.fixture(autouse=True)
 def clear_proxy_environment(monkeypatch):
+    monkeypatch.setattr(sensor, "requests", requests)
     for name in (
         "http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY", "no_proxy", "NO_PROXY",
     ):
