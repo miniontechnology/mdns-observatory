@@ -96,23 +96,27 @@ INTERFACE=br20 COLLECTOR_URL=http://<collector>:8053 docker run --net=host ...
 
 ```
 pip install dnslib
-python3 collector/app.py &          # collector on :8053, DB in /data or ./data
+DASHBOARD_TOKEN=dev DB_PATH=/tmp/mdns.db python3 collector/app.py &
 INTERFACE=eth0 COLLECTOR_URL=http://127.0.0.1:8053 python3 sensor/sensor.py &
 python3 tools/simulator.py --rate 3 # synthetic Sonos/ATV/Josh traffic
-# open http://localhost:8053
+# open http://localhost:8053/?token=dev
 ```
 
-Set `DB_PATH=/tmp/mdns.db` to keep the demo DB out of the way.
+For an intentionally unauthenticated local demo, use `DASHBOARD_AUTH=off`
+instead of `DASHBOARD_TOKEN=dev`.
 
 ## Security notes
 
 - **No TLS** — sensor→collector traffic and the dashboard are plain HTTP. This
   is designed for a trusted LAN. If you expose the collector beyond the LAN,
   put it behind a reverse proxy with TLS and auth.
-- **Dashboard/API has no auth** — anyone on the network can read the dashboard
-  and query the API. The data is mDNS metadata only (device names, service
-  types), but treat port 8053 as LAN-only. Firewall it or bind behind a proxy
-  if that matters to you.
+- **Dashboard/API reads require auth by default** — `/api/*` reads are refused
+  with 401 until `DASHBOARD_TOKEN` is set. `DASHBOARD_AUTH=off` explicitly opts
+  out. `/`, `/static`, and `/healthz` stay open; sensor ingest paths keep their
+  own `SENSOR_TOKEN` gate.
+- **Host-header allowlist** — `ALLOWED_HOSTS` defaults to `localhost`; IP-literal
+  hosts are always allowed. This blocks DNS rebinding; add your NAS hostname if
+  you browse by name.
 - **Ingest auth is optional** — set `SENSOR_TOKEN` on both collector and
   sensors to require an `X-Sensor-Token` header on `/api/events`. Unset = open
   ingest (fine on a trusted LAN).
@@ -139,6 +143,10 @@ Set `DB_PATH=/tmp/mdns.db` to keep the demo DB out of the way.
 | `INTERFACE` | sensor | — | interface to sniff |
 | `SENSOR_ID` | sensor | hostname | label in dashboard |
 | `SENSOR_TOKEN` | both | unset | shared secret for ingest auth (`X-Sensor-Token` header) |
+| `DASHBOARD_TOKEN` | collector | unset | shared secret for dashboard/API reads; unset means reads are refused |
+| `DASHBOARD_AUTH` | collector | on | set to `off` to explicitly allow unauthenticated dashboard/API reads |
+| `ALLOWED_HOSTS` | collector | localhost | comma-separated dashboard hostnames; IP-literal hosts always work |
+| `BIND_HOST` | collector | 0.0.0.0 | interface address for the collector listener |
 | `BATCH_SECONDS` / `BATCH_MAX` | sensor | 2 / 500 | flush tuning |
 | `CHATTY_PPS` | collector | 5 | pps threshold for chatty alert |
 | `RETENTION_HOURS` | collector | 72 | packet/question/answer retention |
