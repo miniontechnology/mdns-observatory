@@ -119,8 +119,10 @@ Set `DB_PATH=/tmp/mdns.db` to keep the demo DB out of the way.
 - **Ingest auth is optional** — set `SENSOR_TOKEN` on both collector and
   sensors to require an `X-Sensor-Token` header on `/api/events`. Unset = open
   ingest (fine on a trusted LAN).
-- **Sensor privileges** — needs `network_mode: host` and `NET_RAW` to sniff.
-  It only reads packets; it transmits nothing except HTTP(S) to the collector.
+- **Sensor privileges** — runs as non-root uid 1000 and needs
+  `network_mode: host` to sniff. `NET_RAW` is granted via a file capability on
+  the Python interpreter; all other capabilities are dropped. Its root
+  filesystem is read-only.
 - **Collector runs non-root** inside its container (uid 1000).
 
 ## Remote sensors over TLS

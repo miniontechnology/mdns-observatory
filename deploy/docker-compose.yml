@@ -47,15 +47,15 @@ services:
     container_name: mdns-sensor
     restart: unless-stopped
     network_mode: host        # sees the host's LAN interface + multicast traffic
-    # The image runs as non-root (uid 1000). AF_PACKET capture needs CAP_NET_RAW,
-    # granted here explicitly; every other capability is dropped. If your runtime
-    # rejects this, relax cap_drop — do not simply revert to running as root.
+    # Image runs non-root (uid 1000); Python carries cap_net_raw as a file
+    # capability. cap_drop ALL + cap_add NET_RAW bounds it to NET_RAW.
+    # no-new-privileges is deliberately not set because the kernel ignores file
+    # capabilities under it (the image has no setuid binaries, which is what NNP
+    # would guard against).
     cap_drop:
       - ALL
     cap_add:
       - NET_RAW
-    security_opt:
-      - no-new-privileges:true
     read_only: true           # sensor writes no files; rootfs stays immutable
     tmpfs:
       - /tmp                  # Python may need /tmp for temp files
