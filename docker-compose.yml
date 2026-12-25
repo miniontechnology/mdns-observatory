@@ -1,6 +1,6 @@
 # Deploy file — pulls prebuilt images from GHCR, no clone or local build needed.
 #   0. Add SENSOR_TOKEN to `.env` beside this file (keeps an existing one):
-#      grep -qs '^SENSOR_TOKEN=.' .env || (umask 077; printf '\nSENSOR_TOKEN=%s\n' "$(openssl rand -hex 32)" >> .env)
+#      grep -qs '^SENSOR_TOKEN=.' .env || (umask 077; printf '\nSENSOR_TOKEN=%s\n' "$(openssl rand -hex 32)" >> .env; chmod 600 .env)
 #   1. If the GHCR packages are public, skip to step 2. Otherwise, one-time:
 #      docker login ghcr.io -u <github-user>  (password = PAT with read:packages)
 #   2. Set INTERFACE to your LAN interface (check `ip link`; often eth0 or ovs_eth0)

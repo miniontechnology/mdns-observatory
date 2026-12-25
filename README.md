@@ -31,9 +31,9 @@ smart TVs, Josh.ai).
 
 **Zero-clone deploy** — grab `deploy/docker-compose.yml`, then:
 
-1. Add a shared sensor token to `.env` next to the compose file (owner-only
-   permissions; an existing token is kept):
-   `grep -qs '^SENSOR_TOKEN=.' .env || (umask 077; printf '\nSENSOR_TOKEN=%s\n' "$(openssl rand -hex 32)" >> .env)`
+1. Add a shared sensor token to `.env` next to the compose file (the file is made
+   owner-only; an existing token is kept):
+   `grep -qs '^SENSOR_TOKEN=.' .env || (umask 077; printf '\nSENSOR_TOKEN=%s\n' "$(openssl rand -hex 32)" >> .env; chmod 600 .env)`
 2. If the GHCR packages are public, skip this. Otherwise, one-time:
    `docker login ghcr.io -u <github-user>` with a PAT (`read:packages` scope)
    so the NAS can pull the private images.
